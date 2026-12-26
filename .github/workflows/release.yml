@@ -1,4 +1,4 @@
-# Publishing a release with a tag like v0.5.0, or pushing such a tag, builds the app for every system and adds the files.
+# Publishing a release with a tag like v0.5.0, or pushing such a tag, builds the app for Windows and adds the files.
 # Installed apps then update themselves.
 # Started by hand, it only checks that everything builds.
 name: Release
@@ -17,9 +17,7 @@ jobs:
       matrix:
         # The app looks for these names, see src/update.rs.
         include:
-          - { os: ubuntu-24.04, built: voicespeak, name: voicespeak-linux-x86_64 }
           - { os: windows-latest, built: voicespeak.exe, name: voicespeak-windows-x86_64.exe }
-          - { os: macos-latest, built: voicespeak, name: voicespeak-macos-aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,12 +26,6 @@ jobs:
         if: github.ref_type == 'tag'
         shell: bash
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
-      - name: Install libraries
-        if: runner.os == 'Linux'
-        run: >
-          sudo apt-get update && sudo apt-get install -y clang pkg-config libasound2-dev libpipewire-0.3-dev
-          libwayland-dev libegl-dev libgbm-dev libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev
-          libxkbcommon-x11-0 libdbus-1-dev
       - name: Build without needing the Visual C++ runtime
         if: runner.os == 'Windows'
         shell: bash
