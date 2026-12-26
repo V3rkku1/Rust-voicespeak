@@ -1,6 +1,6 @@
-use crate::{audio::Mixer, link, screen};
+use crate::{audio::Mixer, link, peer, screen};
 use eframe::egui::{ColorImage, Context};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::select_ok};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -103,28 +103,34 @@ async fn run(
 ) -> Result<(), String> {
     let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE * 2));
     let tls = link::tls(&address).map(Arc::new);
-    let urls = link::urls(&address);
-    // With several addresses most are expected to fail, so do not wait long for each.
-    let patience = Duration::from_secs(if urls.len() > 1 { 4 } else { 10 });
-    let mut result = Err("That is not an address".to_string());
-    for base in urls {
+    // All at once, because most of several addresses are expected to fail.
+    let attempts = link::urls(&address).into_iter().map(|base| {
         let connector = tls.clone().map(Connector::Rustls);
-        // Nagle's algorithm would hold back small voice packets.
-        let connecting =
-            connect_async_tls_with_config(format!("{base}/ws"), Some(config), true, connector);
-        result = match timeout(patience, connecting).await {
-            Ok(Ok((ws, _))) => {
-                let _ = url.set(base);
-                Ok(ws)
-            }
-            Ok(Err(e)) => Err(format!("Cannot reach the server: {e}")),
-            Err(_) => Err("The server did not answer. Is it running?".into()),
+        let attempt = async move {
+            let base = match base.strip_prefix(link::PEER) {
+                Some(id) => {
+                    // An open port is better if there is one, so it gets a head start.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let address = peer::forward(id).await;
+                    address.map_err(|e| format!("Cannot reach the server: {e}"))?
+                }
+                None => base,
+            };
+            // Nagle's algorithm would hold back small voice packets.
+            connect_async_tls_with_config(format!("{base}/ws"), Some(config), true, connector)
+                .await
+                .map(|(ws, _)| (ws, base))
+                .map_err(|e| format!("Cannot reach the server: {e}"))
         };
-        if result.is_ok() {
-            break;
-        }
-    }
-    let ws = result?;
+        Box::pin(async move {
+            let silent = |_| Err("The server did not answer. Is it running?".to_string());
+            timeout(Duration::from_secs(15), attempt)
+                .await
+                .unwrap_or_else(silent)
+        })
+    });
+    let ((ws, base), _) = select_ok(attempts).await?;
+    let _ = url.set(base);
     let (mut sink, mut stream) = ws.split();
     let video = screen::decoder(frames, ctx.clone());
 

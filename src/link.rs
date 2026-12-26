@@ -2,7 +2,8 @@
 //!
 //! `wss://chat.example.com/CODE` is a server with a normal certificate, `ws://` one without encryption.
 //! `voice://1.2.3.4:47800,192.168.0.5:47800/CERTIFICATE/CODE` is somebody's own computer: the ways to reach it, and the
-//! SHA-256 of its certificate, which nobody else vouches for. An address is a link without the code.
+//! SHA-256 of its certificate, which nobody else vouches for. A way without a port is a public key, see `peer.rs`.
+//! An address is a link without the code.
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -37,12 +38,19 @@ pub fn pin(address: &str) -> Option<&str> {
     Some(address.strip_prefix(OWN)?.split_once('/')?.1)
 }
 
-/// Base addresses to try in turn.
+/// What the base address of a public key starts with.
+pub const PEER: &str = "peer:";
+
+/// Base addresses to try.
 pub fn urls(address: &str) -> Vec<String> {
     match address.strip_prefix(OWN) {
         Some(rest) => {
             let hosts = rest.split('/').next().unwrap_or("").split(',');
-            hosts.map(|h| format!("wss://{h}")).collect()
+            let url = |h: &str| match h.contains(':') {
+                true => format!("wss://{h}"),
+                false => format!("{PEER}{h}"),
+            };
+            hosts.map(url).collect()
         }
         None => vec![address.into()],
     }
@@ -149,6 +157,9 @@ mod tests {
             parse("voice://1.2.3.4:5,10.0.0.2:5/ff/abc"),
             (own.0.clone(), own.1.clone(), Some(s("abc")))
         );
+        let (address, code) = split("voice://10.0.0.2:5,ab12/ff/abc");
+        assert_eq!(urls(&address), ["wss://10.0.0.2:5", "peer:ab12"]);
+        assert_eq!((pin(&address), code), (Some("ff"), Some(s("abc"))));
         let (address, _) = split("voice://1.2.3.4:5,10.0.0.2:5/ff/abc");
         assert_eq!(
             parse(&address),

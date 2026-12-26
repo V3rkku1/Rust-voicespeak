@@ -29,19 +29,22 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 **Stop hosting** is in the same window and in the menu under the server's name. Closing the app stops it too. Accounts,
 messages and files are kept, and the server starts again together with the app.
 
-The app asks your router to open port 47800 (UPnP), and the link then works from anywhere. The invite window tells if
-that failed, for example because UPnP is off or because your internet provider shares one address between customers.
-Then you can:
+The app asks your router to open port 47800 (UPnP). If that fails, for example because UPnP is off or because your
+internet provider shares one address between customers, the same link still works. The app then connects in the way
+Syncthing does, by a public key and without an account: straight through both routers where they allow it, otherwise
+over a relay that sees only encrypted data. This uses [iroh](https://www.iroh.computer) and the free relays of its
+makers. They limit the speed and promise nothing, so a shared screen can be slow over them. If it is, you can:
 
-- press **Open to the internet with a free tunnel**. It downloads Cloudflare's `cloudflared` and goes through their
+- press **Hide my address with a free tunnel**. It downloads Cloudflare's `cloudflared` and goes through their
   network. No account is needed, but the link changes every time you start hosting, and Cloudflare could read the
   traffic; or
 - forward TCP port 47800 to your computer in the router's settings, and replace the address in the link with your
   public one; or
-- let the friend with the better router host.
+- let the friend with the better router host, or use a free server, see below.
 
 **Good to know:** a direct link contains your IP address, so send it only to people you trust. Your computer has to be
-on and Voicespeak running for anyone to talk. If your address changes, send a new link; accounts stay.
+on and Voicespeak running for anyone to talk. If your address changes, old links
+keep working through the public key.
 
 ## Build it
 
@@ -83,7 +86,13 @@ This needs no domain name, and nobody's computer has to run. This repository has
 4. After about 10 minutes it prints an invite link. In the app choose **Join**, paste it, and create your account at
    once, because the first one becomes the owner. Then send the link to your friends.
 
-The same command updates the server later, or goes on where it was interrupted. "Out of host capacity" means that all
+The server then updates itself every night between 4 and 5 (UTC), which can interrupt a call for some seconds. It
+follows the releases of this repository, as the apps do, or the newest code as long as there is no release. If a new
+version does not start, the previous one and its database come back. To turn this off, run
+`sudo systemctl disable --now voicespeak-update.timer` on the server. `journalctl -u voicespeak-update` shows what
+it did. Whoever can change this repository can run code on the server, so protect the GitHub account.
+
+The same command updates the server at once, or goes on where it was interrupted. "Out of host capacity" means that all
 free servers are taken at the moment: try again later. If it falls back to the smallest kind, the first start can take
 an hour.
 

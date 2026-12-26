@@ -7,6 +7,7 @@ mod files;
 mod host;
 mod link;
 mod net;
+mod peer;
 mod screen;
 mod session;
 mod settings;
@@ -822,7 +823,7 @@ fn reach(ui: &mut egui::Ui, host: &Host) {
         ui.label(RichText::new(text).small().color(theme::dim(ui)));
     };
     let ctx = ui.ctx().clone();
-    let (direct, tunnel) = host.state();
+    let (direct, peer, tunnel) = host.state();
     match &tunnel {
         Tunnel::Open(_) => {
             ui.label(RichText::new("• Open through Cloudflare").color(theme::live(ui)));
@@ -857,6 +858,15 @@ fn reach(ui: &mut egui::Ui, host: &Host) {
             note(
                 ui,
                 "Friends connect straight to this computer, encrypted. The link contains your IP address, so share it only with people you trust.",
+            );
+            "Hide my address with a free tunnel"
+        }
+        Direct::Local(_, why) if peer => {
+            ui.label(RichText::new("• Open to the internet").color(theme::live(ui)));
+            note(ui, why);
+            note(
+                ui,
+                "Friends get through anyway: straight to this computer where the routers allow it, otherwise over a free relay, which can be slow for screens. It is encrypted either way. Share the link only with people you trust, because it leads to your IP address.",
             );
             "Hide my address with a free tunnel"
         }

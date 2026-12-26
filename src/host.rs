@@ -1,5 +1,5 @@
 //! Runs a server inside the app, and lets friends reach it.
-// Skipped: dynamic DNS and IPv6. The link carries the current addresses, and a tunnel covers networks where they fail.
+// Skipped: dynamic DNS and IPv6. The link carries the current addresses, and the public key covers networks where they fail.
 use axum_server::{
     accept::NoDelayAcceptor,
     tls_rustls::{RustlsAcceptor, RustlsConfig},
@@ -19,7 +19,7 @@ use std::{
 use tokio::runtime::Runtime;
 use voicespeak::server;
 
-use crate::link::fingerprint;
+use crate::{link::fingerprint, peer};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -46,6 +46,8 @@ pub enum Tunnel {
 
 struct Shared {
     direct: Direct,
+    /// Friends can connect with the public key.
+    peer: bool,
     tunnel: Tunnel,
     process: Option<Child>,
     stopped: bool,
@@ -62,6 +64,7 @@ pub struct Host {
     port: u16,
     shared: Arc<Mutex<Shared>>,
     runtime: Option<Runtime>,
+    peer: iroh::Endpoint,
     /// Dropping the first closes the router's port, and the second reports that it is done.
     router: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -104,15 +107,24 @@ impl Host {
 
         let shared = Arc::new(Mutex::new(Shared {
             direct: Direct::Checking,
+            peer: false,
             tunnel: Tunnel::Off,
             process: None,
             stopped: false,
         }));
+        let peer = runtime.block_on(peer::serve(peer_key(dir)?, port))?;
+        let (endpoint, state, changed) = (peer.clone(), shared.clone(), repaint.clone());
+        runtime.spawn(async move {
+            endpoint.online().await;
+            state.lock().unwrap().peer = true;
+            changed();
+        });
+        let id = peer.id();
         let (stop, stopped) = mpsc::channel();
         let (done, is_done) = mpsc::channel();
         let state = shared.clone();
         thread::spawn(move || {
-            keep_port_open(&pin, &stopped, |direct| {
+            keep_port_open(&format!("{id}/{pin}"), &stopped, |direct| {
                 state.lock().unwrap().direct = direct;
                 repaint();
             });
@@ -126,20 +138,21 @@ impl Host {
             port,
             shared,
             runtime: Some(runtime),
+            peer,
             router: Some((stop, is_done)),
         })
     }
 
-    pub fn state(&self) -> (Direct, Tunnel) {
+    pub fn state(&self) -> (Direct, bool, Tunnel) {
         let shared = self.shared.lock().unwrap();
-        (shared.direct.clone(), shared.tunnel.clone())
+        (shared.direct.clone(), shared.peer, shared.tunnel.clone())
     }
 
     /// The best address for friends right now.
     pub fn public_address(&self) -> Option<String> {
         match self.state() {
-            (_, Tunnel::Open(address)) => Some(address),
-            (Direct::Open(address) | Direct::Local(address, _), _) => Some(address),
+            (.., Tunnel::Open(address)) => Some(address),
+            (Direct::Open(address) | Direct::Local(address, _), ..) => Some(address),
             _ => None,
         }
     }
@@ -182,6 +195,10 @@ impl Drop for Host {
             let _ = done.recv_timeout(Duration::from_secs(2));
         }
         if let Some(runtime) = self.runtime.take() {
+            // Otherwise friends would notice only after a while.
+            let close =
+                async { tokio::time::timeout(Duration::from_secs(1), self.peer.close()).await };
+            let _ = runtime.block_on(close);
             runtime.shutdown_background();
         }
     }
@@ -203,6 +220,15 @@ fn certificate(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((fs::read(certificate)?, fs::read(key)?))
 }
 
+/// The public key stays the same too.
+fn peer_key(dir: &Path) -> Result<[u8; 32]> {
+    let path = dir.join("peer.key");
+    if !path.exists() {
+        write_private(&path, &iroh::SecretKey::generate().to_bytes())?;
+    }
+    Ok(fs::read(path)?.as_slice().try_into()?)
+}
+
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
@@ -212,16 +238,16 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(data)
 }
 
-/// Asks the router to forward the port, and keeps asking until told to stop.
-fn keep_port_open(pin: &str, stopped: &mpsc::Receiver<()>, report: impl Fn(Direct)) {
+/// Asks the router to forward the port, and keeps asking until told to stop. `rest` is the rest of the link.
+fn keep_port_open(rest: &str, stopped: &mpsc::Receiver<()>, report: impl Fn(Direct)) {
     let mut opened: Option<Gateway> = None;
     loop {
         let own = own_ip(None);
         let direct = match forward(&mut opened) {
             Ok((public, own)) => {
-                Direct::Open(format!("voice://{public}:{PORT},{own}:{PORT}/{pin}"))
+                Direct::Open(format!("voice://{public}:{PORT},{own}:{PORT},{rest}"))
             }
-            Err(why) => Direct::Local(format!("voice://{own}:{PORT}/{pin}"), why.to_string()),
+            Err(why) => Direct::Local(format!("voice://{own}:{PORT},{rest}"), why.to_string()),
         };
         report(direct);
         // Renewed early, and often enough to notice a new address.

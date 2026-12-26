@@ -22,8 +22,8 @@ default = ["app", "server"]
 # The app contains the server too, for hosting with one click.
 app = [
     "server", "dep:arboard", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
-    "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
-    "dep:tokio-tungstenite", "dep:libc", "dep:xcap", "dep:xcb",
+    "dep:iroh", "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
+    "dep:tokio-tungstenite", "dep:libc", "dep:xcap", "dep:xcb", "tokio/io-util",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
@@ -38,6 +38,7 @@ futures-util = "0.3"
 global-hotkey = { version = "0.7", optional = true }
 igd-next = { version = "0.16", optional = true }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
+iroh = { version = "1.7", default-features = false, features = ["platform-verifier", "portmapper", "tls-aws-lc-rs"], optional = true }
 nnnoiseless = { version = "0.5", default-features = false, optional = true }
 openh264 = { version = "0.9", optional = true }
 opus = { version = "0.4", optional = true }
