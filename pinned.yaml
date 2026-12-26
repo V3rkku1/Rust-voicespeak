@@ -1,0 +1,7 @@
+# Added to compose.yaml by setup.sh, for servers without a domain name: invite links then name the certificate itself.
+services:
+  caddy:
+    command: caddy run --adapter caddyfile --config /pinned.Caddyfile
+    volumes:
+      - ./pinned.Caddyfile:/pinned.Caddyfile:ro
+      - ./pinned:/pinned:ro

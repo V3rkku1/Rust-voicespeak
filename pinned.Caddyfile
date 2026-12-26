@@ -1,0 +1,10 @@
+{
+	admin off
+	auto_https off
+	# Apps connect to an IP address, which TLS does not pass on as a name.
+	default_sni voicespeak
+}
+:443 {
+	tls /pinned/certificate.pem /pinned/key.pem
+	reverse_proxy voicespeak:3000
+}

@@ -68,10 +68,37 @@ connects to it, and nobody connects to anyone else directly:
 The server passes on every message, voice and screen, and keeps the messages and files. It has to be running for anyone
 to talk. Only the server needs an open port. Friends need the app, the server's address and the invite code.
 
-### On a server that is always on
+### Always on, for free, at Oracle Cloud
 
-Without anyone's computer running, you need a small rented server with Docker, and a domain name. The smallest one
-does: the server uses about 10 MB of memory and hardly any processor time.
+This needs no domain name, and nobody's computer has to run. This repository has to be public for it.
+
+1. Make an account at [oracle.com/cloud/free](https://www.oracle.com/cloud/free/). It asks for a card to check who you
+   are. Choose a region near you, because it cannot be changed later.
+2. On [cloud.oracle.com](https://cloud.oracle.com), press the **>_** button at the top and open **Cloud Shell**. At the
+   top of the terminal choose **Network**, then **Public Network**.
+3. Paste this and press Enter:
+
+       curl -fsSL https://raw.githubusercontent.com/V3rkku1/Rust-voicespeak/HEAD/oracle.sh | bash
+
+4. After about 10 minutes it prints an invite link. In the app choose **Join**, paste it, and create your account at
+   once, because the first one becomes the owner. Then send the link to your friends.
+
+The same command updates the server later, or goes on where it was interrupted. "Out of host capacity" means that all
+free servers are taken at the moment: try again later. If it falls back to the smallest kind, the first start can take
+an hour.
+
+Oracle may stop free servers that have little to do for a week, and Voicespeak has little to do. The same command
+starts it again, if there is room. Paid ("Pay As You Go") accounts are said to be exempt and still get the free
+amount, but can cost money if you use more. Make backups, as shown below, in the folder `/opt/voicespeak`.
+
+On any other server with Ubuntu 22.04 or newer and an open port 443, this does the same:
+
+    curl -fsSL https://raw.githubusercontent.com/V3rkku1/Rust-voicespeak/HEAD/setup.sh | sudo bash
+
+### On a server with a domain name
+
+You need a small rented server with Docker, and a domain name. The smallest one does: the server uses about 10 MB of
+memory and hardly any processor time.
 
 1. Point the domain, for example `chat.example.com`, at the server's IP address (a DNS "A" record).
 2. Open ports 80 and 443 in the server's firewall.
