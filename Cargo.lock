@@ -4959,6 +4959,7 @@ dependencies = [
  "global-hotkey",
  "igd-next",
  "image",
+ "libc",
  "nnnoiseless",
  "openh264",
  "opus",
@@ -4973,6 +4974,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "xcap",
+ "xcb",
 ]
 
 [[package]]

@@ -139,8 +139,8 @@ More info, then Run anyway. On macOS and Linux run `chmod +x` on the file first,
 ## Limits
 
 - Use headphones: there is no echo cancellation.
-- Screen share has no sound. Pictures are encoded by the processor, not the graphics card, so 4K or 120 frames per
-  second need a fast one. The app shows the speed you really get.
+- Screen share has no sound. Pictures are encoded by the processor, not the graphics card. On four cores of a
+  server processor, 1080p reached about 90 frames per second and 4K about 20. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
 - A forgotten password can only be reset on a server that runs on its own.
 - An account is connected from one device at a time. Connecting from another ends the first connection.

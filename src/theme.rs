@@ -39,7 +39,7 @@ pub const THEMES: [(&str, bool, [u32; 7]); 5] = [
         "Paper",
         true,
         [
-            0xe9e2db, 0xfaf6f1, 0xece5de, 0xe0d7ce, 0xd3c8bd, 0x2c2422, 0x6c5f5a,
+            0xe9e2db, 0xfaf6f1, 0xe0d6cc, 0xd5c9bd, 0xc8baad, 0x2c2422, 0x6c5f5a,
         ],
     ),
 ];

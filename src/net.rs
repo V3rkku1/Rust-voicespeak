@@ -166,7 +166,7 @@ async fn run(
                     let _ = events.send(Event::Msg(msg));
                     ctx.request_repaint();
                 }
-                Message::Binary(data) if data.len() > 5 => {
+                Message::Binary(data) if data.len() >= 5 => {
                     let id = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
                     match data[0] {
                         VOICE => mixer.push(id, &data[5..]),

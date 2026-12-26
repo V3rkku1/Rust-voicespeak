@@ -123,14 +123,18 @@ impl Share {
 /// Where frames come from.
 enum Source {
     Stream(VideoRecorder, FrameReceiver),
-    // xcap streams X11 as fast as it can whatever the wanted rate, so take single pictures there.
+    #[cfg(target_os = "linux")]
     Poll(Monitor),
+    #[cfg(target_os = "linux")]
+    Shared(crate::x11::Grabber),
 }
 
 impl Source {
     fn open(monitor: Monitor) -> Result<Self, Box<dyn Error>> {
-        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return Ok(Self::Poll(monitor));
+        // xcap streams X11 as fast as it can whatever the wanted rate, so take single pictures there.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Ok(crate::x11::Grabber::new(&monitor).map_or(Self::Poll(monitor), Self::Shared));
         }
         #[cfg(any(windows, target_os = "macos"))]
         let (recorder, frames) = monitor.video_recorder_with_native_fps(Default::default())?;
@@ -143,6 +147,9 @@ impl Source {
     /// The newest picture, or `None` if there was no new one for a while.
     fn next(&self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
         let (_, frames) = match self {
+            #[cfg(target_os = "linux")]
+            Self::Shared(grabber) => return grabber.grab().map(Some),
+            #[cfg(target_os = "linux")]
             Self::Poll(monitor) => return Ok(Some(monitor.capture_image()?)),
             Self::Stream(recorder, frames) => (recorder, frames),
         };
@@ -205,11 +212,13 @@ fn shrink(image: &RgbaImage, (tw, th): (u32, u32)) -> Vec<u8> {
     out
 }
 
-fn to_yuv(image: &RgbaImage, max_height: u32) -> YUVBuffer {
+/// The picture with at most `max_height` lines.
+fn scaled(image: &RgbaImage, max_height: u32) -> RgbaImage {
     let size = fit(image.dimensions(), max_height);
-    let shrunk = (size != image.dimensions()).then(|| shrink(image, size));
-    let pixels = shrunk.as_deref().unwrap_or(image);
-    YUVBuffer::from_rgba8_source(RgbaSliceU8::new(pixels, (size.0 as usize, size.1 as usize)))
+    if size == image.dimensions() {
+        return image.clone();
+    }
+    RgbaImage::from_raw(size.0, size.1, shrink(image, size)).unwrap_or_default()
 }
 
 /// Captures and shrinks on this thread, and encodes on another, so that both can take a whole frame's time.
@@ -243,7 +252,7 @@ fn capture(
         if image == last {
             continue;
         }
-        if tx.send(to_yuv(&image, quality.height)).is_err() {
+        if tx.send(scaled(&image, quality.height)).is_err() {
             break;
         }
         last = image;
@@ -270,7 +279,7 @@ fn encoder(quality: &Quality, (width, height): (usize, usize)) -> Result<Encoder
 }
 
 fn encode(
-    frames: &mpsc::Receiver<YUVBuffer>,
+    frames: &mpsc::Receiver<RgbaImage>,
     quality: Quality,
     video: &Out,
     sent: &Sent,
@@ -279,7 +288,9 @@ fn encode(
     let mut key_at = Instant::now();
     loop {
         match frames.recv_timeout(Duration::from_millis(100)) {
-            Ok(yuv) => {
+            Ok(image) => {
+                let size = (image.width() as usize, image.height() as usize);
+                let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, size));
                 let encoder = match current.take() {
                     Some((encoder, old)) if old.dimensions() == yuv.dimensions() => encoder,
                     _ => encoder(&quality, yuv.dimensions())?,
@@ -406,7 +417,7 @@ mod tests {
         });
         let (tx, rx) = mpsc::channel();
         for _ in 0..3 {
-            tx.send(to_yuv(&image, 1080)).unwrap();
+            tx.send(scaled(&image, 1080)).unwrap();
         }
         drop(tx);
         let (out, mut sent) = tokio::sync::mpsc::channel(9);

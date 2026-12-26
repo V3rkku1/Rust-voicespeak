@@ -11,6 +11,8 @@ mod session;
 mod settings;
 mod theme;
 mod update;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use audio::Controls;
 use eframe::egui::{self, Align, Layout, Margin, RichText, vec2};

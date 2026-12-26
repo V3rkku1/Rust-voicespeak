@@ -35,7 +35,9 @@ struct Speaker {
     playing: bool,
     loud: Option<Instant>,
     lead: usize,
-    /// When the buffer ran dry.
+    /// The sender went quiet, so nothing more comes for now.
+    ended: bool,
+    /// When the buffer ran dry although more should have come.
     dry: Option<Instant>,
     /// Packets since the last review, and the least that was buffered since.
     packets: u32,
@@ -45,7 +47,7 @@ struct Speaker {
 impl Speaker {
     /// Finds the shortest delay that still plays without gaps.
     fn adapt(&mut self) {
-        // Someone who stopped talking also lets the buffer run dry, but for longer than a hiccup.
+        // A long gap is a lost connection, which no reasonable delay would hide.
         if self
             .dry
             .take()
@@ -163,6 +165,7 @@ impl Mixer {
                         playing: false,
                         loud: None,
                         lead: MIN_LEAD,
+                        ended: false,
                         dry: None,
                         packets: 0,
                         least: usize::MAX,
@@ -177,6 +180,10 @@ impl Mixer {
         let Some(s) = speakers.get_mut(&id) else {
             return;
         };
+        s.ended = packet.is_empty();
+        if s.ended {
+            return;
+        }
         let mut pcm = [0.0; FRAME * 6];
         let Ok(n) = s.decoder.decode_float(packet, &mut pcm, false) else {
             return;
@@ -213,14 +220,14 @@ impl Mixer {
         out.fill(0.0);
         for (id, s) in self.speakers.lock().unwrap().iter_mut() {
             let volume = self.volume(*id);
-            s.playing |= s.buffer.len() >= s.lead;
+            s.playing |= s.buffer.len() >= s.lead || s.ended && !s.buffer.is_empty();
             if !s.playing {
                 continue;
             }
             for o in out.iter_mut() {
                 let Some(sample) = s.buffer.pop_front() else {
                     s.playing = false;
-                    s.dry = Some(Instant::now());
+                    s.dry = (!s.ended).then(Instant::now);
                     break;
                 };
                 *o += sample * volume;
@@ -390,7 +397,7 @@ where
     let mut resampler = Resampler::new(config.sample_rate() as usize, RATE);
     let mut frame = Vec::with_capacity(FRAME);
     let mut denoiser = DenoiseState::new();
-    let (mut bitrate, mut quiet) = (0, 0);
+    let (mut bitrate, mut quiet, mut sending) = (0, 0, false);
     let on_error = controls.clone().on_error();
     let on_audio = move |data: &[T], _: &_| {
         let mut input = data
@@ -422,14 +429,17 @@ where
             } else {
                 quiet + 1
             };
+            let send = !controls.silent() && quiet < HOLD;
+            // An empty packet tells that this is a pause, not a slow connection.
+            let ending = std::mem::replace(&mut sending, send) && !send;
             // On a stalled uplink drop voice instead of sending it late.
             if let Some(out) = &out
-                && !controls.silent()
-                && quiet < HOLD
+                && (send || ending)
                 && out.max_capacity() - out.capacity() < 50
                 && let Ok(packet) = encoder.encode_vec_float(&frame, 1000)
             {
-                let _ = out.try_send(Message::binary([&[VOICE], &packet[..]].concat()));
+                let packet = if send { &packet[..] } else { &[] };
+                let _ = out.try_send(Message::binary([&[VOICE], packet].concat()));
             }
             frame.clear();
         }
@@ -528,6 +538,13 @@ mod tests {
         let lead = || mixer.speakers.lock().unwrap()[&1].lead;
         let buffered = || mixer.speakers.lock().unwrap()[&1].buffer.len();
         let mut out = [0.0; FRAME];
+        // Short words with pauses are not a bad connection.
+        for _ in 0..5 {
+            (0..3).for_each(|_| mixer.push(1, &packet));
+            mixer.push(1, &[]);
+            (0..5).for_each(|_| mixer.mix(&mut out));
+        }
+        assert!(lead() == MIN_LEAD && buffered() == 0);
         // Two packets at a time with nothing in between: every second frame is late.
         for _ in 0..3 {
             mixer.push(1, &packet);

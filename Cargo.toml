@@ -23,7 +23,7 @@ default = ["app", "server"]
 app = [
     "server", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
     "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
-    "dep:tokio-tungstenite", "dep:xcap",
+    "dep:tokio-tungstenite", "dep:libc", "dep:xcap", "dep:xcb",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
@@ -51,6 +51,11 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"], optional = true }
 xcap = { version = "0.11", optional = true }
+
+# Fast screen capture on X11. xcap brings both along anyway.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+xcb = { version = "1.7", features = ["randr", "shm"], optional = true }
 
 # Unoptimised audio and video code is too slow for live calls.
 [profile.dev.package."*"]
