@@ -120,12 +120,19 @@ The bandwidth choice halves or doubles the screen numbers. A screen where nothin
 | `ADDR` | Address and port to listen on | `127.0.0.1:3000` |
 | `DATA` | Folder for the database and the files | `data` |
 
+### 4K with the graphics card
+
+The app encodes and decodes screens on the graphics card with FFmpeg. If FFmpeg is not installed, **Set it up** in the
+share window downloads it once from [BtbN's builds](https://github.com/BtbN/FFmpeg-Builds), 60 to 180 MB. On macOS run
+`brew install ffmpeg` instead. Everyone who sends or watches 4K should do this. It uses NVENC, AMF, Quick Sync, VAAPI
+or VideoToolbox, whichever works first, and goes back to the processor if none does or if it fails while sharing.
+
 ## Releases and updates
 
-Pushing a tag builds the app for Windows, Linux and macOS and publishes it:
-
-1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, and commit.
-2. `git tag v0.5.0 && git push origin v0.5.0`
+1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.5.0 is ready.
+2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.5.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.5.0&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A-%20%5BWindows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-windows-x86_64.exe%29%0A-%20%5BmacOS%20with%20Apple%20silicon%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-macos-aarch64%29%0A-%20%5BLinux%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-linux-x86_64%29%0A%0AThe%20files%20appear%20about%2015%20minutes%20after%20this%20release%20is%20published.%0A%0A%23%23%20First%20start%0A%0A-%20%2A%2AWindows%2A%2A%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A-%20%2A%2AmacOS%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-macos-aarch64%20%26%26%20xattr%20-d%20com.apple.quarantine%20voicespeak-macos-aarch64%60%0A-%20%2A%2ALinux%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-linux-x86_64%60%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20Host%20a%20server%20from%20inside%20the%20app%2C%20and%20invite%20friends%20with%20a%20link%0A-%20Screen%20share%20up%20to%204K%20at%2060%20frames%20per%20second%20and%20more%2C%20encoded%20by%20NVIDIA%2C%20AMD%2C%20Intel%20and%20Apple%20graphics%20cards%0A-%20Clear%20voice%20with%20low%20delay%20and%20noise%20suppression%0A-%20Profile%20pictures%2C%20themes%20and%20accent%20colors%0A-%20Direct%20messages%2C%20files%2C%20roles%20and%20saved%20history%0A)**. For a later version change the tag, the title and the list of news.
+3. Press **Publish release**. That builds the app for Windows, Linux and macOS and adds the files after about 15
+   minutes.
 
 Installed apps look for a new release at every start, download it in the background, check it against GitHub's
 checksum and offer to restart. This works only while the repository is **public**, and only for people who use the
@@ -139,8 +146,8 @@ More info, then Run anyway. On macOS and Linux run `chmod +x` on the file first,
 ## Limits
 
 - Use headphones: there is no echo cancellation.
-- Screen share has no sound. Pictures are encoded by the processor, not the graphics card. On four cores of a
-  server processor, 1080p reached about 90 frames per second and 4K about 20. The app shows the speed you really get.
+- Screen share has no sound. Without the graphics card, four cores of a server processor reached about 90 frames per
+  second in 1080p and 20 in 4K. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
 - A forgotten password can only be reset on a server that runs on its own.
 - An account is connected from one device at a time. Connecting from another ends the first connection.

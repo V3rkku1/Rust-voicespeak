@@ -1,4 +1,7 @@
-use crate::net::{Event, Frames, Out};
+use crate::{
+    card,
+    net::{Event, Frames, Out},
+};
 use eframe::egui::{ColorImage, Context};
 use image::RgbaImage;
 use openh264::{
@@ -29,12 +32,15 @@ pub const RATES: [u32; 5] = [15, 30, 60, 90, 120];
 const KEY_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Quality {
     /// At most this many lines. Smaller screens are not enlarged.
     pub height: u32,
     pub fps: u32,
     /// Multiplies the bandwidth.
     pub data: f32,
+    /// Use the graphics card if it can encode.
+    pub card: bool,
 }
 
 impl Default for Quality {
@@ -43,6 +49,7 @@ impl Default for Quality {
             height: 1080,
             fps: 30,
             data: 1.0,
+            card: true,
         }
     }
 }
@@ -62,6 +69,19 @@ struct Sent {
     frames: AtomicU32,
     bytes: AtomicUsize,
     height: AtomicU32,
+    /// Whether the graphics card does the work.
+    card: AtomicBool,
+}
+
+impl Sent {
+    fn send(&self, video: &Out, height: usize, key: bool, picture: &[u8]) {
+        let kind = if key { VIDEO_KEY } else { VIDEO };
+        let data = [&[kind], picture].concat();
+        self.frames.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(data.len(), Relaxed);
+        self.height.store(height as u32, Relaxed);
+        let _ = video.try_send(Message::binary(data));
+    }
 }
 
 /// Sends one monitor until dropped.
@@ -113,7 +133,12 @@ impl Share {
             let frames = self.sent.frames.swap(0, Relaxed) as f32 / passed;
             let bits = self.sent.bytes.swap(0, Relaxed) as f32 * 8.0 / passed / 1e6;
             let height = self.sent.height.load(Relaxed);
-            self.speed = format!("{height}p, {frames:.0} fps, {bits:.1} Mbit/s");
+            let card = if self.sent.card.load(Relaxed) {
+                " (graphics card)"
+            } else {
+                ""
+            };
+            self.speed = format!("{height}p, {frames:.0} fps, {bits:.1} Mbit/s{card}");
             self.since = Instant::now();
         }
         &self.speed
@@ -213,12 +238,13 @@ fn shrink(image: &RgbaImage, (tw, th): (u32, u32)) -> Vec<u8> {
 }
 
 /// The picture with at most `max_height` lines.
-fn scaled(image: &RgbaImage, max_height: u32) -> RgbaImage {
+fn scaled(image: &Arc<RgbaImage>, max_height: u32) -> Arc<RgbaImage> {
     let size = fit(image.dimensions(), max_height);
     if size == image.dimensions() {
         return image.clone();
     }
-    RgbaImage::from_raw(size.0, size.1, shrink(image, size)).unwrap_or_default()
+    let small = RgbaImage::from_raw(size.0, size.1, shrink(image, size));
+    Arc::new(small.unwrap_or_default())
 }
 
 /// Captures and shrinks on this thread, and encodes on another, so that both can take a whole frame's time.
@@ -241,7 +267,7 @@ fn capture(
 
     let period = Duration::from_secs_f64(1.0 / quality.fps as f64);
     let mut due = Instant::now();
-    let mut last = RgbaImage::default();
+    let mut last = Arc::new(RgbaImage::default());
     while !stop.load(Relaxed) {
         thread::sleep(due.saturating_duration_since(Instant::now()));
         due = Instant::now().max(due + period);
@@ -249,9 +275,10 @@ fn capture(
             continue;
         };
         // A still screen costs almost nothing this way.
-        if image == last {
+        if image == *last {
             continue;
         }
+        let image = Arc::new(image);
         if tx.send(scaled(&image, quality.height)).is_err() {
             break;
         }
@@ -278,14 +305,47 @@ fn encoder(quality: &Quality, (width, height): (usize, usize)) -> Result<Encoder
     Encoder::with_api_config(OpenH264API::from_source(), config)
 }
 
+enum Codec {
+    Processor(Box<Encoder>),
+    Card(card::Encoder),
+}
+
+/// The graphics card's encoder if there is one and `card` allows it.
+fn codec(
+    quality: &Quality,
+    size: (usize, usize),
+    card: bool,
+    video: &Out,
+    sent: &Arc<Sent>,
+) -> Result<Codec, openh264::Error> {
+    let (out, counters) = (video.clone(), sent.clone());
+    let mut broken = false;
+    let deliver = move |key: bool, data: &[u8]| {
+        // The server refuses enormous pictures, and without one the next ones are of no use.
+        broken = data.len() >= MAX_MESSAGE || broken && !key;
+        if !broken {
+            counters.send(&out, size.1, key, data);
+        }
+    };
+    let bitrate = quality.bitrate(size.0 as u32, size.1 as u32);
+    let found = card.then(|| card::Encoder::new(size, quality.fps, bitrate, deliver));
+    let found = found.flatten();
+    sent.card.store(found.is_some(), Relaxed);
+    Ok(match found {
+        Some(found) => Codec::Card(found),
+        None => Codec::Processor(Box::new(encoder(quality, size)?)),
+    })
+}
+
 fn encode(
-    frames: &mpsc::Receiver<RgbaImage>,
+    frames: &mpsc::Receiver<Arc<RgbaImage>>,
     quality: Quality,
     video: &Out,
-    sent: &Sent,
+    sent: &Arc<Sent>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut current: Option<(Encoder, YUVBuffer)> = None;
+    let mut current: Option<(Codec, YUVBuffer)> = None;
     let mut key_at = Instant::now();
+    let mut card = quality.card;
     loop {
         match frames.recv_timeout(Duration::from_millis(100)) {
             Ok(image) => {
@@ -293,7 +353,7 @@ fn encode(
                 let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, size));
                 let encoder = match current.take() {
                     Some((encoder, old)) if old.dimensions() == yuv.dimensions() => encoder,
-                    _ => encoder(&quality, yuv.dimensions())?,
+                    _ => codec(&quality, yuv.dimensions(), card, video, sent)?,
                 };
                 current = Some((encoder, yuv));
             }
@@ -309,28 +369,39 @@ fn encode(
         if video.max_capacity() - video.capacity() >= 5 {
             continue;
         }
+        if let Codec::Card(card_encoder) = encoder {
+            if card_encoder.encode([yuv.y(), yuv.u(), yuv.v()]).is_ok() {
+                // It makes a key frame by itself if the last one is this old.
+                if key_at.elapsed() >= KEY_EVERY {
+                    key_at = Instant::now();
+                }
+                continue;
+            }
+            // The card gave up, so go on without it.
+            card = false;
+            *encoder = codec(&quality, yuv.dimensions(), card, video, sent)?;
+        }
+        let Codec::Processor(encoder) = encoder else {
+            continue;
+        };
         if key_at.elapsed() >= KEY_EVERY {
             encoder.force_intra_frame();
         }
         let encoded = encoder.encode(yuv)?;
         let key = encoded.frame_type() == FrameType::IDR;
-        let mut data = vec![if key { VIDEO_KEY } else { VIDEO }];
-        encoded.write_vec(&mut data);
+        let data = encoded.to_vec();
         // The encoder skips frames to keep its bitrate, and the server refuses enormous ones.
-        if data.len() == 1 {
+        if data.is_empty() {
             continue;
         }
-        if data.len() > MAX_MESSAGE {
+        if data.len() >= MAX_MESSAGE {
             encoder.force_intra_frame();
             continue;
         }
         if key {
             key_at = Instant::now();
         }
-        sent.frames.fetch_add(1, Relaxed);
-        sent.bytes.fetch_add(data.len(), Relaxed);
-        sent.height.store(yuv.dimensions().1 as u32, Relaxed);
-        let _ = video.try_send(Message::binary(data));
+        sent.send(video, yuv.dimensions().1, key, &data);
     }
 }
 
@@ -354,13 +425,22 @@ impl VideoIn {
     }
 }
 
+#[derive(Default)]
+enum Viewer {
+    /// For a key frame.
+    #[default]
+    Waiting,
+    Processor(Decoder),
+    Card(card::Decoder),
+}
+
 pub fn decoder(frames: Frames, ctx: Context) -> VideoIn {
     let (tx, rx) = mpsc::channel();
     let backlog = Arc::new(AtomicUsize::new(0));
     let queued = backlog.clone();
     thread::spawn(move || {
-        // `None` means wait for a key frame.
-        let mut decoders: HashMap<u32, Option<Decoder>> = HashMap::new();
+        let mut decoders: HashMap<u32, Viewer> = HashMap::new();
+        let mut card = true;
         for job in rx {
             match job {
                 Job::Keep(ids) => {
@@ -376,16 +456,43 @@ pub fn decoder(frames: Frames, ctx: Context) -> VideoIn {
                         continue;
                     };
                     if behind {
-                        *decoder = None;
+                        *decoder = Viewer::Waiting;
                         continue;
                     }
-                    if key && decoder.is_none() {
-                        *decoder = Decoder::new().ok();
-                    }
-                    let Some(d) = decoder else { continue };
-                    if let Some(image) = decode(d, &data) {
+                    let (frames, ctx) = (frames.clone(), ctx.clone());
+                    let show = move |image| {
                         frames.lock().unwrap().insert(id, image);
                         ctx.request_repaint();
+                    };
+                    if let Viewer::Card(d) = decoder {
+                        if key && card::parameters(&data) != d.parameters {
+                            // Another size, or another encoder.
+                            *decoder = Viewer::Waiting;
+                        } else if d.decode(&data).is_ok() {
+                            continue;
+                        } else {
+                            card = false;
+                            *decoder = Viewer::Waiting;
+                        }
+                    }
+                    if key && matches!(decoder, Viewer::Waiting) {
+                        *decoder = Decoder::new().map_or(Viewer::Waiting, Viewer::Processor);
+                    }
+                    let Viewer::Processor(d) = decoder else {
+                        continue;
+                    };
+                    let Some(image) = decode(d, &data) else {
+                        continue;
+                    };
+                    // The processor's decoder tells the size, which the card's has to know.
+                    let size = image.size;
+                    show.clone()(image);
+                    if key
+                        && card
+                        && let Some(mut d) = card::Decoder::new(size, &data, show)
+                        && d.decode(&data).is_ok()
+                    {
+                        *decoder = Viewer::Card(d);
                     }
                 }
             }
@@ -416,12 +523,13 @@ mod tests {
             })
         });
         let (tx, rx) = mpsc::channel();
+        let image = Arc::new(image);
         for _ in 0..3 {
             tx.send(scaled(&image, 1080)).unwrap();
         }
         drop(tx);
         let (out, mut sent) = tokio::sync::mpsc::channel(9);
-        encode(&rx, Quality::default(), &out, &Sent::default()).unwrap();
+        encode(&rx, Quality::default(), &out, &Default::default()).unwrap();
         let mut decoder = Decoder::new().unwrap();
         let mut shown = None;
         let mut kinds = vec![];

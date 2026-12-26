@@ -1,5 +1,6 @@
 use crate::{
     audio::{self, Controls},
+    card,
     screen::{HEIGHTS, Quality, RATES},
     theme::{self, ACCENTS, Look, THEMES, dim, heading, icon, primary},
 };
@@ -64,6 +65,7 @@ impl Settings {
         controls.set_levels(self.gain, self.volume);
         controls.denoise.store(self.denoise, Relaxed);
         controls.push_to_talk.store(self.push_to_talk, Relaxed);
+        card::WANTED.store(self.screen.card, Relaxed);
     }
 }
 
@@ -348,9 +350,47 @@ pub fn quality(ui: &mut Ui, q: &mut Quality, (width, height): (u32, u32)) {
     let rate = q.bitrate(width * lines / height, lines) as f32 / 1e6;
     let hint = format!(
         "Up to {rate:.1} Mbit/s from you, and as much from the server to each viewer. \
-        High settings need a fast processor. While sharing you see the speed you really get."
+        While sharing you see the speed you really get."
     );
     ui.label(RichText::new(hint).small().color(dim(ui)));
+    graphics_card(ui, &mut q.card);
+}
+
+/// Everyone who sends or watches 4K needs this, because processors are too slow for it.
+fn graphics_card(ui: &mut Ui, wanted: &mut bool) {
+    ui.checkbox(wanted, "Use the graphics card to send and watch screens");
+    if !*wanted {
+        return;
+    }
+    let note = match card::state() {
+        card::State::Ready(_, Some(encoder)) => format!("Ready, with {encoder}."),
+        card::State::Ready(_, None) => {
+            "Watching works. For sending, no supported graphics card or an old driver was \
+            found, so the processor does that."
+                .into()
+        }
+        card::State::Busy(step) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(step);
+            });
+            return;
+        }
+        state => {
+            let ctx = ui.ctx().clone();
+            if ui.button("Set it up").clicked() {
+                let dir = eframe::storage_dir("Voicespeak").unwrap_or_default();
+                card::prepare(dir, true, move || ctx.request_repaint());
+            }
+            match state {
+                card::State::Failed(error) => error,
+                _ => "Needed for smooth 4K, for you and for those who watch. Downloads the free program FFmpeg \
+                    from github.com/BtbN once (60 to 180 MB)."
+                    .into(),
+            }
+        }
+    };
+    ui.label(RichText::new(note).small().color(dim(ui)));
 }
 
 fn swatch(ui: &mut Ui, name: &str, fill: egui::Color32, chosen: bool) -> bool {

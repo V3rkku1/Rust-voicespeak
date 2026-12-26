@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod card;
 mod files;
 mod host;
 mod link;
@@ -70,6 +71,8 @@ fn main() -> eframe::Result {
                     .store(e.state == HotKeyState::Pressed, Relaxed);
             }));
             app.saved.settings.apply(&cc.egui_ctx, &app.controls);
+            let ctx = cc.egui_ctx.clone();
+            card::prepare(app.data.clone(), false, move || ctx.request_repaint());
             if app.saved.settings.update {
                 app.look_for_update(&cc.egui_ctx);
             }
@@ -361,7 +364,10 @@ impl App {
                 ))
             }
             Want::Invite => self.inviting = true,
-            Want::Quality(quality) => self.saved.settings.screen = quality,
+            Want::Quality(quality) => {
+                self.saved.settings.screen = quality;
+                card::WANTED.store(quality.card, Relaxed);
+            }
             Want::StopHosting => self.stop_hosting(),
             Want::LogOut => self.log_out(),
         }

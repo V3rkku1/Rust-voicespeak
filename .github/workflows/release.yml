@@ -1,4 +1,5 @@
-# Pushing a tag like v0.5.0 builds the app for every system and publishes it. Installed apps then update themselves.
+# Publishing a release with a tag like v0.5.0, or pushing such a tag, builds the app for every system and adds the files.
+# Installed apps then update themselves.
 # Started by hand, it only checks that everything builds.
 name: Release
 on:
@@ -56,6 +57,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" voicespeak-* --generate-notes --repo "$GITHUB_REPOSITORY"
+      # A release made on the website is there already, one from a pushed tag is not.
+      - run: >
+          gh release upload "$GITHUB_REF_NAME" voicespeak-* --clobber ||
+          gh release create "$GITHUB_REF_NAME" voicespeak-* --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

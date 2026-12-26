@@ -331,10 +331,18 @@ fn tunnel_address(line: &str) -> Option<String> {
     valid.then(|| format!("wss://{name}.trycloudflare.com"))
 }
 
-fn no_window(command: &mut Command) {
+pub fn no_window(command: &mut Command) {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
     let _ = command;
+}
+
+pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(1800))
+        .build()?;
+    let data = client.get(url).send()?.error_for_status()?.bytes()?;
+    Ok(data.into())
 }
 
 /// The installed program, or one downloaded from Cloudflare's releases.
@@ -368,13 +376,7 @@ fn cloudflared(dir: &Path) -> Result<PathBuf> {
         os => format!("cloudflared-{os}-{arch}"),
     };
     let url = format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{file}");
-    let data = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?
-        .get(url)
-        .send()?
-        .error_for_status()?
-        .bytes()?;
+    let data = fetch(&url)?;
     let part = dir.join(&file);
     fs::write(&part, data)?;
     if file.ends_with(".tgz") {
