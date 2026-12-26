@@ -9,58 +9,188 @@ pub const VIDEO_KEY: u8 = 2;
 
 pub const MAX_TEXT: usize = 2000;
 pub const MAX_NAME: usize = 32;
+pub const MIN_PASSWORD: usize = 8;
+pub const MAX_FILE: usize = 10 * 1024 * 1024;
 /// What people can react with. Messages refer to these by position.
 pub const REACTIONS: [&str; 6] = ["👍", "❤", "😂", "🎉", "😮", "👀"];
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// Messages sent at once when a conversation is opened, searched or scrolled back.
+pub const PAGE: usize = 50;
+
+/// Where a message is written. `Dm` names the other person, so each side sees a different id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Place {
+    Room(u32),
+    Dm(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Role {
+    Member,
+    /// Manages rooms, deletes messages in them and bans members.
+    Moderator,
+    /// The first account. Also chooses the moderators.
+    Owner,
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum ClientMsg {
-    Join { name: String, password: String },
-    Rename { name: String },
-    Chat { room: usize, text: String, reply: Option<u64> },
-    Edit { id: u64, text: String },
-    Delete { id: u64 },
+    Login {
+        name: String,
+        password: String,
+    },
+    Register {
+        name: String,
+        password: String,
+        invite: String,
+    },
+    Rename {
+        name: String,
+    },
+    ChangePassword {
+        old: String,
+        new: String,
+    },
+    /// `file` is the id that uploading it returned.
+    Chat {
+        place: Place,
+        text: String,
+        reply: Option<u64>,
+        file: Option<String>,
+    },
+    Edit {
+        id: u64,
+        text: String,
+    },
+    Delete {
+        id: u64,
+    },
     /// Adds the reaction, or takes it back.
-    React { id: u64, reaction: usize },
-    Typing { room: usize },
-    Voice { room: Option<usize> },
-    Share { on: bool },
-    Mic { muted: bool, deaf: bool },
+    React {
+        id: u64,
+        reaction: usize,
+    },
+    Typing {
+        place: Place,
+    },
+    Read {
+        place: Place,
+        id: u64,
+    },
+    /// Asks for messages older than `before` that contain `search`.
+    History {
+        place: Place,
+        before: Option<u64>,
+        search: String,
+    },
+    CreateRoom {
+        name: String,
+        voice: bool,
+    },
+    RenameRoom {
+        id: u32,
+        name: String,
+    },
+    DeleteRoom {
+        id: u32,
+    },
+    SetRole {
+        id: u32,
+        role: Role,
+    },
+    Ban {
+        id: u32,
+        banned: bool,
+    },
+    Voice {
+        room: Option<u32>,
+    },
+    Share {
+        on: bool,
+    },
+    Mic {
+        muted: bool,
+        deaf: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum ServerMsg {
-    Welcome { id: u32, rooms: Vec<String>, voice_rooms: Vec<String>, history: Vec<Chat> },
+    /// `token` authorizes file transfers. `dms` are the people this account has written with.
+    Welcome {
+        id: u32,
+        token: String,
+        rooms: Vec<Room>,
+        dms: Vec<u32>,
+        unread: Vec<(Place, u32)>,
+    },
+    Rooms(Vec<Room>),
+    /// Every account, online or not.
     People(Vec<Person>),
     Chat(Chat),
     /// An edit or a reaction: replaces the message with the same id.
     Update(Chat),
     Deleted(u64),
-    Typing { id: u32, room: usize },
+    Typing {
+        id: u32,
+        place: Place,
+    },
+    /// Oldest first. Answers `ClientMsg::History` with the same place, start and search.
+    History {
+        place: Place,
+        before: Option<u64>,
+        search: String,
+        chats: Vec<Chat>,
+    },
+    /// Something was refused, or worked, and the user should know.
+    Notice(String),
+    /// The connection ends after this.
     Error(String),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Room {
+    pub id: u32,
+    pub name: String,
+    pub voice: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chat {
     pub id: u64,
-    pub room: usize,
-    /// The connection that sent it. Reconnecting gives a new id.
+    pub place: Place,
     pub author: u32,
-    pub name: String,
     pub text: String,
     /// Milliseconds since the Unix epoch.
     pub time: u64,
     pub edited: bool,
-    pub reply: Option<u64>,
+    pub reply: Option<Reply>,
+    pub file: Option<FileInfo>,
     /// Who reacted, in the order of `REACTIONS`.
     pub reactions: [Vec<u32>; REACTIONS.len()],
+}
+
+/// The start of the message being answered, or `None` if it was deleted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub original: Option<(u32, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Person {
     pub id: u32,
     pub name: String,
-    pub voice: Option<usize>,
+    pub role: Role,
+    pub online: bool,
+    pub banned: bool,
+    pub voice: Option<u32>,
     pub sharing: bool,
     pub muted: bool,
     pub deaf: bool,

@@ -1,17 +1,19 @@
 //! Everything on screen while connected.
 use crate::{
     audio::{self, Controls, SPEAKING},
+    files::{Files, Preview, is_image, size},
     net::Net,
     screen::{self, Share},
     settings::{Settings, percent},
     theme::{accent, alert, avatar, card, dim, heading, icon, live, paint_avatar, primary},
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Popup, PopupCloseBehavior, Rect, RichText, Sense, Ui, UiBuilder,
-    pos2, vec2,
+    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Popup, PopupCloseBehavior, Rect,
+    RichText, Sense, Ui, UiBuilder, pos2, vec2,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, hash_map::Entry},
+    path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,8 +28,8 @@ pub struct Env<'a> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
-    Text(usize),
-    Voice(usize),
+    Chat(Place),
+    Voice(u32),
 }
 
 enum Action {
@@ -35,25 +37,46 @@ enum Action {
     Edit(u64),
     Delete(u64),
     React(u64, usize),
+    Older,
+    Save(FileInfo),
+    Zoom(FileInfo),
+}
+
+/// Something that cannot be undone, waiting for a yes.
+#[derive(Clone, Copy)]
+enum Ask {
+    DeleteRoom(u32),
+    Ban(u32),
 }
 
 pub struct Session {
     pub me: u32,
-    pub notice: String,
     pub open_settings: bool,
-    rooms: Vec<String>,
-    voice_rooms: Vec<String>,
-    history: Vec<Chat>,
+    /// Shown for a few seconds.
+    toast: Option<(String, Instant)>,
+    files: Files,
+    rooms: Vec<Room>,
     people: Vec<Person>,
+    dms: Vec<u32>,
+    /// Loaded messages of the conversations opened so far, oldest first.
+    chats: HashMap<Place, Vec<Chat>>,
+    /// Conversations with nothing older left to load.
+    complete: HashSet<Place>,
     view: View,
-    unread: HashMap<usize, usize>,
-    drafts: Vec<String>,
+    unread: HashMap<Place, u32>,
+    drafts: HashMap<Place, String>,
+    attached: Option<PathBuf>,
     reply: Option<u64>,
     editing: Option<u64>,
     search: String,
+    found: Vec<Chat>,
     hide_people: bool,
-    typing: HashMap<u32, (usize, Instant)>,
+    typing: HashMap<u32, (Place, Instant)>,
     typing_sent: Option<Instant>,
+    /// Name being typed for a new or renamed room.
+    room_name: String,
+    ask: Option<Ask>,
+    zoomed: Option<FileInfo>,
     /// Microphone and speakers, open during a call.
     call: Option<[audio::Running; 2]>,
     call_opened: Instant,
@@ -66,7 +89,10 @@ pub struct Session {
 
 // Relative time, because std cannot tell the local time zone.
 fn ago(time: u64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     match now.saturating_sub(time) / 60_000 {
         0 => "now".into(),
         m @ 1..60 => format!("{m} min ago"),
@@ -77,33 +103,61 @@ fn ago(time: u64) -> String {
 
 /// Splits an area into `n` equal cells, with the column count that fits the largest wide screens.
 fn grid(area: Rect, n: usize) -> Vec<Rect> {
-    let size = |columns: usize| vec2(area.width() / columns as f32, area.height() / n.div_ceil(columns) as f32);
+    let size = |columns: usize| {
+        vec2(
+            area.width() / columns as f32,
+            area.height() / n.div_ceil(columns) as f32,
+        )
+    };
     let fits = |columns: &usize| size(*columns).x.min(size(*columns).y * 16.0 / 9.0);
-    let columns = (1..=n).max_by(|a, b| fits(a).total_cmp(&fits(b))).unwrap_or(1);
+    let columns = (1..=n)
+        .max_by(|a, b| fits(a).total_cmp(&fits(b)))
+        .unwrap_or(1);
     let size = size(columns);
     let cell = |i: usize| area.min + size * vec2((i % columns) as f32, (i / columns) as f32);
-    (0..n).map(|i| Rect::from_min_size(cell(i), size).shrink(5.0)).collect()
+    (0..n)
+        .map(|i| Rect::from_min_size(cell(i), size).shrink(5.0))
+        .collect()
+}
+
+fn first_room(rooms: &[Room]) -> View {
+    View::Chat(Place::Room(
+        rooms.iter().find(|r| !r.voice).map_or(0, |r| r.id),
+    ))
 }
 
 impl Session {
-    pub fn new(me: u32, rooms: Vec<String>, voice_rooms: Vec<String>, history: Vec<Chat>) -> Self {
+    pub fn new(
+        me: u32,
+        files: Files,
+        rooms: Vec<Room>,
+        dms: Vec<u32>,
+        unread: Vec<(Place, u32)>,
+    ) -> Self {
         Self {
             me,
-            notice: String::new(),
             open_settings: false,
-            drafts: vec![String::new(); rooms.len()],
+            toast: None,
+            files,
+            view: first_room(&rooms),
             rooms,
-            voice_rooms,
-            history,
             people: vec![],
-            view: View::Text(0),
-            unread: HashMap::new(),
+            dms,
+            chats: HashMap::new(),
+            complete: HashSet::new(),
+            unread: unread.into_iter().collect(),
+            drafts: HashMap::new(),
+            attached: None,
             reply: None,
             editing: None,
             search: String::new(),
+            found: vec![],
             hide_people: false,
             typing: HashMap::new(),
             typing_sent: None,
+            room_name: String::new(),
+            ask: None,
+            zoomed: None,
             call: None,
             call_opened: Instant::now(),
             share: None,
@@ -113,38 +167,133 @@ impl Session {
         }
     }
 
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    pub fn attach(&mut self, path: PathBuf) {
+        self.attached = Some(path);
+        self.editing = None;
+    }
+
     pub fn receive(&mut self, msg: ServerMsg) {
         match msg {
-            ServerMsg::People(people) => self.people = people,
+            ServerMsg::Rooms(rooms) => {
+                self.rooms = rooms;
+                if let View::Chat(Place::Room(id)) | View::Voice(id) = self.view
+                    && self.room(id).is_none()
+                {
+                    self.show(first_room(&self.rooms));
+                }
+            }
+            ServerMsg::People(people) => {
+                let before = self.voice_room();
+                self.people = people;
+                // Leaving by ourselves closes the call first, so this was not our doing.
+                if before.is_some() && self.voice_room().is_none() && self.in_call() {
+                    (self.call, self.share) = (None, None);
+                    self.notice("The voice room was closed");
+                }
+            }
             ServerMsg::Chat(chat) => {
-                if self.view != View::Text(chat.room) {
-                    *self.unread.entry(chat.room).or_default() += 1;
+                if chat.author != self.me {
+                    *self.unread.entry(chat.place).or_default() += 1;
+                }
+                if let Place::Dm(peer) = chat.place {
+                    self.open_dm(peer);
                 }
                 self.typing.remove(&chat.author);
-                self.history.push(chat);
+                // Conversations that are not loaded yet get it with their history.
+                if let Some(chats) = self.chats.get_mut(&chat.place) {
+                    chats.push(chat);
+                }
             }
             ServerMsg::Update(chat) => {
-                if let Some(old) = self.history.iter_mut().find(|c| c.id == chat.id) {
-                    *old = chat;
+                for old in self
+                    .chats
+                    .values_mut()
+                    .flatten()
+                    .chain(&mut self.found)
+                    .filter(|c| c.id == chat.id)
+                {
+                    *old = chat.clone();
                 }
             }
             ServerMsg::Deleted(id) => {
-                self.history.retain(|c| c.id != id);
+                self.chats
+                    .values_mut()
+                    .chain([&mut self.found])
+                    .for_each(|c| c.retain(|c| c.id != id));
                 self.reply.take_if(|r| *r == id);
                 if self.editing.take_if(|e| *e == id).is_some() {
                     self.draft().clear();
                 }
             }
-            ServerMsg::Typing { id, room } if id != self.me => {
-                self.typing.insert(id, (room, Instant::now()));
+            ServerMsg::Typing { id, place } => {
+                self.typing.insert(id, (place, Instant::now()));
             }
-            _ => {}
+            ServerMsg::History {
+                place,
+                search,
+                chats,
+                ..
+            } if !search.is_empty() => {
+                if self.view == View::Chat(place) && self.search == search {
+                    self.found = chats;
+                }
+            }
+            ServerMsg::History {
+                place,
+                before,
+                mut chats,
+                ..
+            } => {
+                if chats.len() < PAGE {
+                    self.complete.insert(place);
+                }
+                if before.is_some() {
+                    chats.append(self.chats.entry(place).or_default());
+                }
+                self.chats.insert(place, chats);
+            }
+            ServerMsg::Notice(text) => self.notice(text),
+            ServerMsg::Welcome { .. } | ServerMsg::Error(_) => {}
+        }
+    }
+
+    fn room(&self, id: u32) -> Option<&Room> {
+        self.rooms.iter().find(|r| r.id == id)
+    }
+
+    fn person(&self, id: u32) -> Option<&Person> {
+        self.people.iter().find(|p| p.id == id)
+    }
+
+    fn name(&self, id: u32) -> &str {
+        self.person(id).map_or("unknown", |p| &p.name)
+    }
+
+    fn room_name_of(&self, id: u32) -> &str {
+        self.room(id).map_or("", |r| &r.name)
+    }
+
+    fn role(&self) -> Role {
+        self.person(self.me).map_or(Role::Member, |p| p.role)
+    }
+
+    fn open_dm(&mut self, peer: u32) {
+        if !self.dms.contains(&peer) {
+            self.dms.insert(0, peer);
         }
     }
 
     fn draft(&mut self) -> &mut String {
-        let room = if let View::Text(room) = self.view { room } else { 0 };
-        &mut self.drafts[room]
+        let place = if let View::Chat(place) = self.view {
+            place
+        } else {
+            Place::Room(0)
+        };
+        self.drafts.entry(place).or_default()
     }
 
     fn show(&mut self, view: View) {
@@ -152,31 +301,36 @@ impl Session {
             self.draft().clear();
         }
         self.reply = None;
+        self.attached = None;
+        self.search.clear();
         self.view = view;
-        self.notice.clear();
-        if let View::Text(room) = view {
-            self.unread.remove(&room);
-        }
     }
 
     pub fn in_call(&self) -> bool {
         self.call.is_some()
     }
 
-    fn voice_room(&self) -> Option<usize> {
-        self.people.iter().find(|p| p.id == self.me)?.voice
+    fn voice_room(&self) -> Option<u32> {
+        self.person(self.me)?.voice
     }
 
     fn open_audio(&mut self, env: &Env) -> bool {
-        self.notice.clear();
         self.call = None;
         self.call_opened = Instant::now();
         env.controls.failed.store(false, Relaxed);
-        let mic = audio::open_mic(&env.settings.mic, Some(env.net.out.clone()), env.controls.clone());
-        let speakers = audio::open_speakers(&env.settings.speakers, env.net.mixer.clone(), env.controls.clone());
+        let mic = audio::open_mic(
+            &env.settings.mic,
+            Some(env.net.out.clone()),
+            env.controls.clone(),
+        );
+        let speakers = audio::open_speakers(
+            &env.settings.speakers,
+            env.net.mixer.clone(),
+            env.controls.clone(),
+        );
         match mic.and_then(|mic| Ok([mic, speakers?])) {
             Ok(call) => self.call = Some(call),
-            Err(e) => self.notice = format!("Cannot open audio: {e}"),
+            Err(e) => self.notice(format!("Cannot open audio: {e}")),
         }
         self.call.is_some()
     }
@@ -184,13 +338,11 @@ impl Session {
     /// Switches a running call to the devices chosen in the settings, or to working ones.
     pub fn reopen_audio(&mut self, env: &Env) {
         if !self.open_audio(env) {
-            let notice = std::mem::take(&mut self.notice);
             self.leave_voice(env);
-            self.notice = notice;
         }
     }
 
-    fn join_voice(&mut self, env: &Env, room: usize) {
+    fn join_voice(&mut self, env: &Env, room: u32) {
         self.stop_share(env.net);
         if self.in_call() || self.open_audio(env) {
             env.net.send(&ClientMsg::Voice { room: Some(room) });
@@ -204,22 +356,27 @@ impl Session {
     }
 
     pub fn send_mic(&self, env: &Env) {
-        let (muted, deaf) = (env.controls.silent(), env.controls.deaf.load(Relaxed));
+        let (muted, deaf) = (env.controls.off(), env.controls.deaf.load(Relaxed));
         env.net.send(&ClientMsg::Mic { muted, deaf });
     }
 
     fn pick_screen(&mut self, env: &Env, ctx: &egui::Context) {
-        self.notice.clear();
         let screens = xcap::Monitor::all().unwrap_or_default();
         self.picker = screens
             .iter()
             .filter_map(|m| {
-                let name = m.friendly_name().or_else(|_| m.name()).unwrap_or("Screen".into());
-                Some((m.id().ok()?, format!("{name}, {} x {}", m.width().ok()?, m.height().ok()?)))
+                let name = m
+                    .friendly_name()
+                    .or_else(|_| m.name())
+                    .unwrap_or("Screen".into());
+                Some((
+                    m.id().ok()?,
+                    format!("{name}, {} x {}", m.width().ok()?, m.height().ok()?),
+                ))
             })
             .collect();
         match self.picker[..] {
-            [] => self.notice = "No screen can be captured here".into(),
+            [] => self.notice("No screen can be captured here"),
             [(id, _)] => self.start_share(env, ctx, id),
             _ => {}
         }
@@ -229,7 +386,13 @@ impl Session {
         self.picker.clear();
         env.net.send(&ClientMsg::Share { on: true });
         let (out, events) = (env.net.out.clone(), env.net.events_tx.clone());
-        self.share = Some(screen::share(id, env.settings.quality, out, events, ctx.clone()));
+        self.share = Some(screen::share(
+            id,
+            env.settings.quality,
+            out,
+            events,
+            ctx.clone(),
+        ));
     }
 
     pub fn stop_share(&mut self, net: &Net) {
@@ -251,60 +414,103 @@ impl Session {
             match self.screens.get_mut(&id) {
                 Some(texture) => texture.set(image, Default::default()),
                 None => {
-                    self.screens.insert(id, ui.ctx().load_texture("screen", image, Default::default()));
+                    self.screens.insert(
+                        id,
+                        ui.ctx().load_texture("screen", image, Default::default()),
+                    );
                 }
             }
         }
         // The pause keeps a device that fails right away from being reopened in a tight loop.
-        if self.in_call() && self.call_opened.elapsed() > Duration::from_secs(2) && env.controls.failed.load(Relaxed) {
+        if self.in_call()
+            && self.call_opened.elapsed() > Duration::from_secs(2)
+            && env.controls.failed.load(Relaxed)
+        {
             self.reopen_audio(env);
         }
         let room = self.voice_room();
-        self.screens.retain(|id, _| self.people.iter().any(|p| p.id == *id && p.sharing && p.voice == room));
-        self.typing.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(4));
+        self.screens.retain(|id, _| {
+            self.people
+                .iter()
+                .any(|p| p.id == *id && p.sharing && p.voice == room)
+        });
+        self.typing
+            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(4));
         // Speaking rings follow the audio threads; message ages only need a slow tick.
-        let tick = if room.is_some() { 150 } else if self.typing.is_empty() { 30_000 } else { 1000 };
+        let tick = if room.is_some() {
+            150
+        } else if self.typing.is_empty() {
+            30_000
+        } else {
+            1000
+        };
         ui.ctx().request_repaint_after(Duration::from_millis(tick));
 
         let gap = Frame::new().fill(ui.visuals().panel_fill).inner_margin(6);
-        let side = |panel: egui::Panel, size| panel.frame(gap).resizable(false).show_separator_line(false).exact_size(size);
+        let side = |panel: egui::Panel, size| {
+            panel
+                .frame(gap)
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(size)
+        };
         side(egui::Panel::left("rooms"), 250.0).show(ui, |ui| self.sidebar(ui, env));
         if !self.hide_people {
             side(egui::Panel::right("people"), 210.0).show(ui, |ui| self.people_list(ui, env));
         }
-        egui::CentralPanel::default().frame(gap).show(ui, |ui| match self.view {
-            View::Text(room) => self.text_view(ui, env, room),
-            View::Voice(room) => self.voice_view(ui, env, room),
-        });
-        self.picker_window(&ui.ctx().clone(), env);
+        egui::CentralPanel::default()
+            .frame(gap)
+            .show(ui, |ui| match self.view {
+                View::Chat(place) => self.chat_view(ui, env, place),
+                View::Voice(room) => self.voice_view(ui, env, room),
+            });
+        let ctx = ui.ctx().clone();
+        self.picker_window(&ctx, env);
+        self.ask_window(&ctx, env);
+        self.zoom_window(&ctx);
     }
 
     fn sidebar(&mut self, ui: &mut Ui, env: &Env) {
-        egui::Panel::bottom("me").frame(Frame::new()).show_separator_line(false).show(ui, |ui| {
-            if self.in_call() {
-                self.call_dock(ui, env);
-            }
-            card(ui, 10).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let Some(me) = self.people.iter().find(|p| p.id == self.me).cloned() else { return };
-                    let ring = self.speaking(env, self.me).then(|| live(ui));
-                    avatar(ui, &me.name, 34.0, ring);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.open_settings = icon(ui, "⚙", "Settings", None, 30.0).clicked();
-                        self.mic_buttons(ui, env, 30.0);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&me.name).strong()).truncate());
+        egui::Panel::bottom("me")
+            .frame(Frame::new())
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                if self.in_call() {
+                    self.call_dock(ui, env);
+                }
+                card(ui, 10).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let Some(me) = self.person(self.me).cloned() else {
+                            return;
+                        };
+                        let ring = self.speaking(env, self.me).then(|| live(ui));
+                        avatar(ui, &me.name, 34.0, ring);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            self.open_settings = icon(ui, "⚙", "Settings", None, 30.0).clicked();
+                            self.mic_buttons(ui, env, 30.0);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&me.name).strong()).truncate(),
+                                );
+                            });
                         });
                     });
                 });
             });
+        let above = Frame::new().outer_margin(Margin {
+            bottom: 8,
+            ..Margin::ZERO
         });
-        let above = Frame::new().outer_margin(Margin { bottom: 8, ..Margin::ZERO });
         egui::CentralPanel::default().frame(above).show(ui, |ui| {
             card(ui, 14).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.label(RichText::new("voicespeak").size(22.0).strong().color(accent(ui)));
+                ui.label(
+                    RichText::new("voicespeak")
+                        .size(22.0)
+                        .strong()
+                        .color(accent(ui)),
+                );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().show(ui, |ui| self.room_list(ui, env));
             });
@@ -313,39 +519,65 @@ impl Session {
 
     fn room_list(&mut self, ui: &mut Ui, env: &Env) {
         let mut go = None;
-        let row = |ui: &mut Ui, glyph: &str, name: &str, selected: bool, badge: Option<usize>| {
-            let mark = RichText::new(glyph).color(dim(ui));
-            let strong = badge.is_some() || selected;
-            let label = if strong { RichText::new(name).strong() } else { RichText::new(name).color(dim(ui)) };
-            let label = if selected { label.color(accent(ui)) } else { label };
-            let badge = RichText::new(badge.map_or(String::new(), |n| n.to_string())).strong().color(accent(ui));
-            let button = egui::Button::new((mark, label, egui::Atom::grow(), badge)).selected(selected);
-            ui.add(button.frame_when_inactive(selected).min_size(vec2(ui.available_width(), 34.0))).clicked()
-        };
         ui.spacing_mut().item_spacing.y = 4.0;
-        heading(ui, "Text");
-        for (i, name) in self.rooms.iter().enumerate() {
-            if row(ui, "#", name, self.view == View::Text(i), self.unread.get(&i).copied()) {
-                go = Some(View::Text(i));
-            }
-        }
-        ui.add_space(10.0);
-        heading(ui, "Voice");
-        for (i, name) in self.voice_rooms.iter().enumerate() {
-            if row(ui, "🔊", name, self.view == View::Voice(i), None) {
-                go = Some(View::Voice(i));
-            }
-            for p in self.people.iter().filter(|p| p.voice == Some(i)) {
-                ui.horizontal(|ui| {
-                    ui.add_space(20.0);
-                    avatar(ui, &p.name, 22.0, self.speaking(env, p.id).then(|| live(ui)));
+        for (title, voice) in [("Text", false), ("Voice", true)] {
+            ui.horizontal(|ui| {
+                heading(ui, title);
+                if self.role() >= Role::Moderator {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        status_marks(ui, p);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&p.name).color(dim(ui))).truncate());
+                        self.new_room(ui, env, voice)
+                    });
+                }
+            });
+            for room in self.rooms.iter().filter(|r| r.voice == voice) {
+                let (glyph, view) = if voice {
+                    ("🔊", View::Voice(room.id))
+                } else {
+                    ("#", View::Chat(Place::Room(room.id)))
+                };
+                let unread = self.unread.get(&Place::Room(room.id)).filter(|_| !voice);
+                let mark = RichText::new(glyph).color(dim(ui));
+                if row(ui, mark, &room.name, self.view == view, unread) {
+                    go = Some(view);
+                }
+                for p in self.people.iter().filter(|p| p.voice == Some(room.id)) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        avatar(
+                            ui,
+                            &p.name,
+                            22.0,
+                            self.speaking(env, p.id).then(|| live(ui)),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            status_marks(ui, p);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&p.name).color(dim(ui)))
+                                        .truncate(),
+                                );
+                            });
                         });
                     });
-                });
+                }
+            }
+            ui.add_space(10.0);
+        }
+        if !self.dms.is_empty() {
+            heading(ui, "Direct messages");
+        }
+        for id in &self.dms {
+            let view = View::Chat(Place::Dm(*id));
+            let online = self.person(*id).is_some_and(|p| p.online);
+            let mark = RichText::new("•").color(if online { live(ui) } else { dim(ui) });
+            if row(
+                ui,
+                mark,
+                self.name(*id),
+                self.view == view,
+                self.unread.get(&Place::Dm(*id)),
+            ) {
+                go = Some(view);
             }
         }
         if let Some(view) = go {
@@ -353,16 +585,74 @@ impl Session {
         }
     }
 
+    fn new_room(&mut self, ui: &mut Ui, env: &Env, voice: bool) {
+        let kind = if voice { "voice room" } else { "text room" };
+        let button = icon(ui, "+", &format!("New {kind}"), None, 22.0);
+        if button.clicked() {
+            self.room_name.clear();
+        }
+        Popup::menu(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(240.0)
+            .show(|ui| {
+                heading(ui, &format!("New {kind}"));
+                if self.name_field(ui, "Create") {
+                    env.net.send(&ClientMsg::CreateRoom {
+                        name: std::mem::take(&mut self.room_name),
+                        voice,
+                    });
+                    ui.close();
+                }
+            });
+    }
+
+    /// Edits `room_name`. True once it is confirmed.
+    fn name_field(&mut self, ui: &mut Ui, action: &str) -> bool {
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.room_name)
+                .char_limit(MAX_NAME)
+                .desired_width(140.0);
+            let edit = ui.add(edit.margin(Margin::symmetric(10, 7)));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.memory(|m| m.focused().is_none()) {
+                edit.request_focus();
+            }
+            let ready = !self.room_name.trim().is_empty();
+            let button = primary(ui, action);
+            let clicked = ui
+                .add_enabled_ui(ready, |ui| ui.add_sized(vec2(70.0, 32.0), button).clicked())
+                .inner;
+            clicked || (enter && ready)
+        })
+        .inner
+    }
+
     fn mic_buttons(&self, ui: &mut Ui, env: &Env, size: f32) {
-        let (muted, deaf) = (env.controls.silent(), env.controls.deaf.load(Relaxed));
+        let (muted, deaf) = (env.controls.off(), env.controls.deaf.load(Relaxed));
         let mut changed = false;
         let color = deaf.then(|| alert(ui));
-        if icon(ui, "🎧", if deaf { "Undeafen" } else { "Deafen" }, color, size).clicked() {
+        if icon(
+            ui,
+            "🎧",
+            if deaf { "Undeafen" } else { "Deafen" },
+            color,
+            size,
+        )
+        .clicked()
+        {
             env.controls.deaf.store(!deaf, Relaxed);
             changed = true;
         }
         let color = muted.then(|| alert(ui));
-        if icon(ui, if muted { "🔇" } else { "🎤" }, if muted { "Unmute" } else { "Mute" }, color, size).clicked() {
+        if icon(
+            ui,
+            if muted { "🔇" } else { "🎤" },
+            if muted { "Unmute" } else { "Mute" },
+            color,
+            size,
+        )
+        .clicked()
+        {
             // Unmuting while deafened turns both back on.
             env.controls.muted.store(!muted, Relaxed);
             env.controls.deaf.store(false, Relaxed);
@@ -378,23 +668,37 @@ impl Session {
         card(ui, 12).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let place = room.and_then(|r| self.voice_rooms.get(r)).map_or("Joining", |r| r).to_string();
+                let place = room.map_or("Joining", |r| self.room_name_of(r)).to_string();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let red = Some(alert(ui));
                     if icon(ui, "📞", "Leave voice", red, 30.0).clicked() {
                         self.leave_voice(env);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("In {place}")).strong().color(live(ui)));
+                        ui.label(
+                            RichText::new(format!("In {place}"))
+                                .strong()
+                                .color(live(ui)),
+                        );
                     });
                 });
             });
-            let sharer = self.people.iter().find(|p| p.sharing && p.id != self.me && p.voice == room && room.is_some());
+            let sharer = self
+                .people
+                .iter()
+                .find(|p| p.sharing && p.id != self.me && p.voice == room && room.is_some());
             if let (Some(sharer), Some(room)) = (sharer, room)
                 && self.view != View::Voice(room)
             {
                 let label = format!("Watch {}'s screen", sharer.name);
-                if ui.add(egui::Button::new(label).truncate().min_size(vec2(ui.available_width(), 0.0))).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(label)
+                            .truncate()
+                            .min_size(vec2(ui.available_width(), 0.0)),
+                    )
+                    .clicked()
+                {
                     self.show(View::Voice(room));
                 }
             }
@@ -402,86 +706,246 @@ impl Session {
         ui.add_space(8.0);
     }
 
-    fn people_list(&self, ui: &mut Ui, env: &Env) {
+    fn people_list(&mut self, ui: &mut Ui, env: &Env) {
+        let mut write_to = None;
         card(ui, 14).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            heading(ui, &format!("Online, {}", self.people.len()));
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for p in &self.people {
-                    let place = p.voice.and_then(|v| self.voice_rooms.get(v)).map(|r| format!("In {r}"));
-                    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                    row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
-                    if row.hovered() || row.has_focus() {
-                        ui.painter().rect_filled(rect, 10, ui.visuals().extreme_bg_color);
-                    }
-                    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0))).layout(Layout::left_to_right(Align::Center)));
-                    ui.style_mut().interaction.selectable_labels = false;
-                    let ring = self.speaking(env, p.id).then(|| live(&ui));
-                    avatar(&mut ui, &p.name, 30.0, ring);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add_space(if place.is_some() { 0.0 } else { 7.0 });
-                        let you = if p.id == self.me { " (you)" } else { "" };
-                        ui.add(egui::Label::new(format!("{}{you}", p.name)).truncate());
-                        if let Some(place) = place {
-                            ui.add(egui::Label::new(RichText::new(place).small().color(live(ui))).truncate());
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    for title in ["Online", "Offline", "Banned"] {
+                        let belongs = |p: &&Person| match title {
+                            "Online" => p.online,
+                            _ => !p.online && p.banned == (title == "Banned"),
+                        };
+                        let people: Vec<_> = self.people.iter().filter(belongs).cloned().collect();
+                        if people.is_empty() || (title == "Banned" && self.role() < Role::Moderator)
+                        {
+                            continue;
                         }
+                        heading(ui, &format!("{title}, {}", people.len()));
+                        for p in people {
+                            self.person_row(ui, env, &p, &mut write_to);
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+        });
+        if let Some(id) = write_to {
+            self.open_dm(id);
+            self.show(View::Chat(Place::Dm(id)));
+        }
+    }
+
+    fn person_row(&mut self, ui: &mut Ui, env: &Env, p: &Person, write_to: &mut Option<u32>) {
+        let place = p.voice.map(|v| format!("In {}", self.room_name_of(v)));
+        let role = match p.role {
+            Role::Owner => Some("Owner"),
+            Role::Moderator => Some("Moderator"),
+            Role::Member => None,
+        };
+        let detail = place.as_deref().or(role);
+        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
+        if row.hovered() || row.has_focus() {
+            ui.painter()
+                .rect_filled(rect, 10, ui.visuals().extreme_bg_color);
+        }
+        let inside = UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(6.0, 4.0)))
+            .layout(Layout::left_to_right(Align::Center));
+        let mut ui = ui.new_child(inside);
+        if !p.online {
+            ui.set_opacity(0.55);
+        }
+        ui.style_mut().interaction.selectable_labels = false;
+        let ring = self.speaking(env, p.id).then(|| live(&ui));
+        avatar(&mut ui, &p.name, 30.0, ring);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(if detail.is_some() { 0.0 } else { 7.0 });
+            let you = if p.id == self.me { " (you)" } else { "" };
+            ui.add(egui::Label::new(format!("{}{you}", p.name)).truncate());
+            if let Some(detail) = detail {
+                let color = if place.is_some() { live(ui) } else { dim(ui) };
+                ui.add(egui::Label::new(RichText::new(detail).small().color(color)).truncate());
+            }
+        });
+        if p.id == self.me {
+            return;
+        }
+        Popup::menu(&row)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(240.0)
+            .show(|ui| {
+                ui.horizontal(|ui| {
+                    avatar(ui, &p.name, 40.0, None);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&p.name).size(18.0).strong());
+                        ui.label(
+                            RichText::new(role.unwrap_or("Member"))
+                                .small()
+                                .color(dim(ui)),
+                        );
                     });
-                    if p.id != self.me {
-                        let popup = Popup::menu(&row).close_behavior(PopupCloseBehavior::CloseOnClickOutside).width(240.0);
-                        popup.show(|ui| {
-                            ui.horizontal(|ui| {
-                                avatar(ui, &p.name, 40.0, None);
-                                ui.label(RichText::new(&p.name).size(18.0).strong());
+                });
+                let wide = vec2(ui.available_width(), 34.0);
+                let message = primary(ui, "Message");
+                if ui.add_sized(wide, message).clicked() {
+                    *write_to = Some(p.id);
+                    ui.close();
+                }
+                if p.online {
+                    let label =
+                        ui.label(RichText::new("Volume, only for you").small().color(dim(ui)));
+                    let mut volume = env.net.mixer.volume(p.id);
+                    if ui.add(percent(&mut volume)).labelled_by(label.id).changed() {
+                        env.net.mixer.set_volume(p.id, volume);
+                    }
+                }
+                if self.role() == Role::Owner {
+                    let (label, role) = match p.role {
+                        Role::Member => ("Make moderator", Role::Moderator),
+                        _ => ("Make regular member", Role::Member),
+                    };
+                    if ui.add_sized(wide, egui::Button::new(label)).clicked() {
+                        env.net.send(&ClientMsg::SetRole { id: p.id, role });
+                    }
+                }
+                if self.role() >= Role::Moderator && self.role() > p.role {
+                    let label =
+                        RichText::new(if p.banned { "Lift ban" } else { "Ban" }).color(alert(ui));
+                    if ui.add_sized(wide, egui::Button::new(label)).clicked() {
+                        if p.banned {
+                            env.net.send(&ClientMsg::Ban {
+                                id: p.id,
+                                banned: false,
                             });
-                            let label = ui.label(RichText::new("Volume, only for you").small().color(dim(ui)));
-                            let mut volume = env.net.mixer.volume(p.id);
-                            if ui.add(percent(&mut volume)).labelled_by(label.id).changed() {
-                                env.net.mixer.set_volume(p.id, volume);
-                            }
-                        });
+                        } else {
+                            self.ask = Some(Ask::Ban(p.id));
+                        }
+                        ui.close();
                     }
                 }
             });
-        });
     }
 
-    fn header(&mut self, ui: &mut Ui, title: String, add: impl FnOnce(&mut Self, &mut Ui)) {
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        env: &Env,
+        title: String,
+        room: Option<u32>,
+        add: impl FnOnce(&mut Self, &mut Ui),
+    ) {
         card(ui, 12).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
                 ui.label(RichText::new(title).size(19.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = if self.hide_people { "Show people" } else { "Hide people" };
-                    let padding = ui.spacing().button_padding;
+                    let label = if self.hide_people {
+                        "Show people"
+                    } else {
+                        "Hide people"
+                    };
                     if icon(ui, "👥", label, None, 32.0).clicked() {
                         self.hide_people = !self.hide_people;
                     }
-                    ui.spacing_mut().button_padding = padding;
+                    if let Some(id) = room.filter(|_| self.role() >= Role::Moderator) {
+                        self.room_menu(ui, env, id);
+                    }
                     add(self, ui);
                 });
             });
-            if !self.notice.is_empty() {
-                ui.label(RichText::new(&self.notice).color(alert(ui)));
-            }
         });
     }
 
-    fn text_view(&mut self, ui: &mut Ui, env: &Env, room: usize) {
-        self.header(ui, format!("# {}", self.rooms[room]), |s, ui| {
-            let search = egui::TextEdit::singleline(&mut s.search).hint_text("🔍 Search").desired_width(170.0);
-            ui.add(search.margin(Margin::symmetric(10, 7)));
-        });
-        egui::Panel::bottom("composer").frame(Frame::new()).show_separator_line(false).show(ui, |ui| self.composer(ui, env, room));
-        let mut action = None;
-        egui::CentralPanel::default().frame(Frame::new().outer_margin(Margin::symmetric(0, 8))).show(ui, |ui| {
-            card(ui, 10).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                let area = egui::ScrollArea::vertical().id_salt(room).stick_to_bottom(true).auto_shrink(false);
-                area.show(ui, |ui| self.messages(ui, room, &mut action));
+    fn room_menu(&mut self, ui: &mut Ui, env: &Env, id: u32) {
+        let button = icon(ui, "✏", "Rename or delete this room", None, 32.0);
+        if button.clicked() {
+            self.room_name = self.room_name_of(id).into();
+        }
+        Popup::menu(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(240.0)
+            .show(|ui| {
+                heading(ui, "Room name");
+                if self.name_field(ui, "Rename") {
+                    env.net.send(&ClientMsg::RenameRoom {
+                        id,
+                        name: self.room_name.clone(),
+                    });
+                    ui.close();
+                }
+                let label = RichText::new("Delete room").color(alert(ui));
+                if ui
+                    .add_sized(vec2(ui.available_width(), 34.0), egui::Button::new(label))
+                    .clicked()
+                {
+                    self.ask = Some(Ask::DeleteRoom(id));
+                    ui.close();
+                }
             });
+    }
+
+    fn chat_view(&mut self, ui: &mut Ui, env: &Env, place: Place) {
+        // An empty entry marks the request as sent; the answer replaces it.
+        let history = |before, search: &str| {
+            env.net.send(&ClientMsg::History {
+                place,
+                before,
+                search: search.into(),
+            });
+        };
+        if let Entry::Vacant(entry) = self.chats.entry(place) {
+            entry.insert(vec![]);
+            history(None, "");
+        }
+        if ui.input(|i| i.focused)
+            && self.unread.contains_key(&place)
+            && let Some(newest) = self.chats[&place].last()
+        {
+            env.net.send(&ClientMsg::Read {
+                place,
+                id: newest.id,
+            });
+            self.unread.remove(&place);
+        }
+        let (title, room) = match place {
+            Place::Room(id) => (format!("# {}", self.room_name_of(id)), Some(id)),
+            Place::Dm(peer) => (self.name(peer).to_string(), None),
+        };
+        self.header(ui, env, title, room, |s, ui| {
+            let search = egui::TextEdit::singleline(&mut s.search)
+                .hint_text("🔍 Search")
+                .desired_width(170.0)
+                .char_limit(100);
+            if ui.add(search.margin(Margin::symmetric(10, 7))).changed() {
+                s.found.clear();
+                if !s.search.trim().is_empty() {
+                    history(None, &s.search);
+                }
+            }
         });
+        egui::Panel::bottom("composer")
+            .frame(Frame::new())
+            .show_separator_line(false)
+            .show(ui, |ui| self.composer(ui, env, place));
+        let mut action = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().outer_margin(Margin::symmetric(0, 8)))
+            .show(ui, |ui| {
+                card(ui, 10).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    let searching = !self.search.trim().is_empty();
+                    let area = egui::ScrollArea::vertical()
+                        .id_salt((place, searching))
+                        .stick_to_bottom(true)
+                        .auto_shrink(false);
+                    area.show(ui, |ui| self.messages(ui, place, &mut action));
+                });
+            });
         match action {
             Some(Action::Reply(id)) => {
                 self.reply = Some(id);
@@ -489,77 +953,152 @@ impl Session {
             }
             Some(Action::Edit(id)) => {
                 self.reply = None;
+                self.attached = None;
                 self.editing = Some(id);
-                let text = self.history.iter().find(|c| c.id == id).map(|c| c.text.clone());
+                let text = self.find(place, id).map(|c| c.text.clone());
                 *self.draft() = text.unwrap_or_default();
             }
             Some(Action::Delete(id)) => env.net.send(&ClientMsg::Delete { id }),
             Some(Action::React(id, reaction)) => env.net.send(&ClientMsg::React { id, reaction }),
+            Some(Action::Older) => {
+                let before = self.chats[&place].first().map(|c| c.id);
+                env.net.send(&ClientMsg::History {
+                    place,
+                    before,
+                    search: String::new(),
+                });
+                return;
+            }
+            Some(Action::Save(file)) => return self.files.save(&file),
+            Some(Action::Zoom(file)) => {
+                self.zoomed = Some(file);
+                return;
+            }
             None => return,
         }
         ui.ctx().memory_mut(|m| m.request_focus("draft".into()));
     }
 
-    fn messages(&self, ui: &mut Ui, room: usize, action: &mut Option<Action>) {
+    fn find(&self, place: Place, id: u64) -> Option<&Chat> {
+        self.chats
+            .get(&place)?
+            .iter()
+            .chain(&self.found)
+            .find(|c| c.id == id)
+    }
+
+    fn messages(&self, ui: &mut Ui, place: Place, action: &mut Option<Action>) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        let search = self.search.trim().to_lowercase();
+        let searching = !self.search.trim().is_empty();
+        let chats = if searching {
+            &self.found
+        } else {
+            &self.chats[&place]
+        };
+        if !searching && !chats.is_empty() && !self.complete.contains(&place) {
+            ui.vertical_centered(|ui| {
+                if ui.button("Load older messages").clicked() {
+                    *action = Some(Action::Older);
+                }
+            });
+        }
         let mut last: Option<&Chat> = None;
-        for chat in self.history.iter().filter(|c| c.room == room && c.text.to_lowercase().contains(&search)) {
+        for chat in chats {
             // Messages sent close together share one heading.
             let follows = chat.reply.is_none()
-                && last.is_some_and(|l| l.author == chat.author && l.name == chat.name && chat.time.saturating_sub(l.time) < 300_000);
+                && !searching
+                && last.is_some_and(|l| {
+                    l.author == chat.author && chat.time.saturating_sub(l.time) < 300_000
+                });
             last = Some(chat);
             ui.add_space(if follows { 0.0 } else { 8.0 });
             let background = ui.painter().add(egui::Shape::Noop);
-            let row = Frame::new().inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.message(ui, chat, follows, action);
-            });
+            let row = Frame::new()
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.message(ui, chat, follows, action);
+                });
             let rect = row.response.rect;
             if ui.rect_contains_pointer(rect) {
-                ui.painter().set(background, egui::Shape::rect_filled(rect, 8, ui.visuals().extreme_bg_color.gamma_multiply(0.5)));
+                ui.painter().set(
+                    background,
+                    egui::Shape::rect_filled(
+                        rect,
+                        8,
+                        ui.visuals().extreme_bg_color.gamma_multiply(0.5),
+                    ),
+                );
                 self.toolbar(ui, rect, chat, action);
             }
         }
-        if last.is_none() {
-            let text = if search.is_empty() { "No messages here yet. Say hello" } else { "Nothing found" };
+        if chats.is_empty() {
+            let text = match (searching, self.complete.contains(&place)) {
+                (true, _) => "Nothing found",
+                (false, true) => "No messages here yet. Say hello",
+                (false, false) => "Loading",
+            };
             ui.label(RichText::new(text).color(dim(ui)));
         }
     }
 
     fn message(&self, ui: &mut Ui, chat: &Chat, follows: bool, action: &mut Option<Action>) {
-        if let Some(reply) = chat.reply {
-            let original = self.history.iter().find(|c| c.id == reply);
-            let quote = original.map_or("a deleted message".into(), |c| format!("{}: {}", c.name, c.text.replace('\n', " ")));
+        if let Some(reply) = &chat.reply {
+            let quote = match &reply.original {
+                Some((author, text)) if text.is_empty() => {
+                    format!("{} sent a file", self.name(*author))
+                }
+                Some((author, text)) => {
+                    format!("{}: {}", self.name(*author), text.replace('\n', " "))
+                }
+                None => "a deleted message".into(),
+            };
             ui.horizontal(|ui| {
                 ui.add_space(46.0);
-                ui.add(egui::Label::new(RichText::new(format!("↩ {quote}")).small().color(dim(ui))).truncate());
+                ui.add(
+                    egui::Label::new(RichText::new(format!("↩ {quote}")).small().color(dim(ui)))
+                        .truncate(),
+                );
             });
         }
+        let author = self.name(chat.author);
         ui.horizontal_top(|ui| {
             if follows {
                 ui.add_space(46.0);
             } else {
-                avatar(ui, &chat.name, 38.0, None);
+                avatar(ui, author, 38.0, None);
             }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 if !follows {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&chat.name).strong());
+                        ui.label(RichText::new(author).strong());
                         ui.label(RichText::new(ago(chat.time)).small().color(dim(ui)));
                     });
                 }
-                ui.add(egui::Label::new(&chat.text).wrap());
+                if !chat.text.is_empty() {
+                    ui.add(egui::Label::new(&chat.text).wrap());
+                }
+                if let Some(file) = &chat.file {
+                    self.file(ui, file, action);
+                }
                 if chat.edited {
                     ui.label(RichText::new("edited").small().color(dim(ui)));
                 }
                 if chat.reactions.iter().any(|r| !r.is_empty()) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().button_padding = vec2(8.0, 3.0);
-                        for (i, who) in chat.reactions.iter().enumerate().filter(|(_, who)| !who.is_empty()) {
+                        for (i, who) in chat
+                            .reactions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, who)| !who.is_empty())
+                        {
                             let label = format!("{} {}", REACTIONS[i], who.len());
-                            if ui.add(egui::Button::new(label).selected(who.contains(&self.me))).clicked() {
+                            let names: Vec<_> = who.iter().map(|w| self.name(*w)).collect();
+                            let button =
+                                ui.add(egui::Button::new(label).selected(who.contains(&self.me)));
+                            if button.on_hover_text(names.join(", ")).clicked() {
                                 *action = Some(Action::React(chat.id, i));
                             }
                         }
@@ -569,10 +1108,50 @@ impl Session {
         });
     }
 
+    fn file(&self, ui: &mut Ui, file: &FileInfo, action: &mut Option<Action>) {
+        if is_image(&file.name) {
+            // Reserve the space while loading, so messages do not jump around.
+            let area = vec2(ui.available_width().min(360.0), 240.0);
+            match self.files.preview(&file.id) {
+                Preview::Ready(texture) => {
+                    let image = egui::Image::new(&texture)
+                        .max_size(area)
+                        .corner_radius(10)
+                        .alt_text(&file.name);
+                    if ui
+                        .add(image.sense(Sense::click()))
+                        .on_hover_text(&file.name)
+                        .clicked()
+                    {
+                        *action = Some(Action::Zoom(file.clone()));
+                    }
+                    return;
+                }
+                Preview::Loading => {
+                    ui.allocate_ui(area, |ui| ui.centered_and_justified(|ui| ui.spinner()));
+                    return;
+                }
+                Preview::Failed => {}
+            }
+        }
+        let label = format!("📄 {}  {}", file.name, size(file.size));
+        if ui
+            .add(egui::Button::new(label).truncate())
+            .on_hover_text("Save this file")
+            .clicked()
+        {
+            *action = Some(Action::Save(file.clone()));
+        }
+    }
+
     fn toolbar(&self, ui: &mut Ui, row: Rect, chat: &Chat, action: &mut Option<Action>) {
         let mine = chat.author == self.me;
-        let width = (REACTIONS.len() + if mine { 3 } else { 1 }) as f32 * 28.0 + 4.0;
-        let rect = Rect::from_min_size(pos2(row.right() - width - 6.0, row.top() + (row.height() - 32.0).min(0.0) / 2.0), vec2(width, 32.0));
+        let deletable =
+            mine || (self.role() >= Role::Moderator && matches!(chat.place, Place::Room(_)));
+        let count = REACTIONS.len() + 1 + usize::from(mine) + usize::from(deletable);
+        let width = count as f32 * 28.0 + 4.0;
+        let top = row.top() + (row.height() - 32.0).min(0.0) / 2.0;
+        let rect = Rect::from_min_size(pos2(row.right() - width - 6.0, top), vec2(width, 32.0));
         ui.painter().rect_filled(rect, 10, ui.visuals().window_fill);
         let layout = Layout::left_to_right(Align::Center);
         let mut ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink(2.0)).layout(layout));
@@ -585,56 +1164,94 @@ impl Session {
         if icon(&mut ui, "↩", "Reply", None, 26.0).clicked() {
             *action = Some(Action::Reply(chat.id));
         }
-        if mine {
-            if icon(&mut ui, "✏", "Edit", None, 26.0).clicked() {
-                *action = Some(Action::Edit(chat.id));
-            }
-            let red = Some(alert(&ui));
-            if icon(&mut ui, "🗑", "Delete", red, 26.0).clicked() {
-                *action = Some(Action::Delete(chat.id));
-            }
+        if mine && icon(&mut ui, "✏", "Edit", None, 26.0).clicked() {
+            *action = Some(Action::Edit(chat.id));
+        }
+        let red = Some(alert(&ui));
+        if deletable && icon(&mut ui, "🗑", "Delete", red, 26.0).clicked() {
+            *action = Some(Action::Delete(chat.id));
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui, env: &Env, room: usize) {
-        let target = self.reply.and_then(|id| self.history.iter().find(|c| c.id == id));
-        let doing = match (self.editing, target) {
-            (Some(_), _) => Some("Editing your message".to_string()),
-            (None, Some(chat)) => Some(format!("Replying to {}", chat.name)),
-            _ => None,
-        };
-        if let Some(doing) = doing {
+    fn composer(&mut self, ui: &mut Ui, env: &Env, place: Place) {
+        if let Some(path) =
+            ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.attach(path);
+        }
+        let mut doing = vec![];
+        if self.editing.is_some() {
+            doing.push("Editing your message".to_string());
+        }
+        if let Some(chat) = self.reply.and_then(|id| self.find(place, id)) {
+            doing.push(format!("Replying to {}", self.name(chat.author)));
+        }
+        if let Some(path) = &self.attached {
+            doing.push(format!(
+                "With {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        if !doing.is_empty() {
             let cancel = ui.horizontal(|ui| {
-                ui.label(RichText::new(doing).small().color(accent(ui)));
+                ui.add(
+                    egui::Label::new(RichText::new(doing.join(", ")).small().color(accent(ui)))
+                        .truncate(),
+                );
                 ui.small_button("Cancel").clicked()
             });
             if cancel.inner || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.reply = None;
+                self.attached = None;
                 if self.editing.take().is_some() {
-                    self.drafts[room].clear();
+                    self.draft().clear();
                 }
             }
         }
-        let hint = format!("Message #{}", self.rooms[room]);
-        let edit = egui::TextEdit::singleline(&mut self.drafts[room]).id("draft".into()).hint_text(hint).char_limit(MAX_TEXT);
-        let edit = ui.add(edit.margin(Margin::symmetric(16, 13)).desired_width(f32::INFINITY));
-        if edit.changed() && self.editing.is_none() && self.typing_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            self.typing_sent = Some(Instant::now());
-            env.net.send(&ClientMsg::Typing { room });
-        }
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let text = std::mem::take(&mut self.drafts[room]);
-            if !text.trim().is_empty() {
-                env.net.send(&match self.editing.take() {
-                    Some(id) => ClientMsg::Edit { id, text },
-                    None => ClientMsg::Chat { room, text, reply: self.reply.take() },
-                });
-                self.typing_sent = None;
+        let hint = match place {
+            Place::Room(id) => format!("Message #{}", self.room_name_of(id)),
+            Place::Dm(peer) => format!("Message {}", self.name(peer)),
+        };
+        ui.horizontal(|ui| {
+            let editing = self.editing.is_some();
+            if ui
+                .add_enabled_ui(!editing, |ui| {
+                    icon(ui, "📎", "Attach a file", None, 44.0).clicked()
+                })
+                .inner
+            {
+                self.files.pick();
             }
-            edit.request_focus();
-        }
-        let typing = |p: &&Person| self.typing.get(&p.id).is_some_and(|(r, _)| *r == room);
-        let names: Vec<_> = self.people.iter().filter(typing).map(|p| p.name.as_str()).collect();
+            let draft = self.drafts.entry(place).or_default();
+            let edit = egui::TextEdit::singleline(draft)
+                .id("draft".into())
+                .hint_text(hint)
+                .char_limit(MAX_TEXT);
+            let edit = ui.add(
+                edit.margin(Margin::symmetric(16, 13))
+                    .desired_width(f32::INFINITY),
+            );
+            if edit.changed()
+                && !editing
+                && self
+                    .typing_sent
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+            {
+                self.typing_sent = Some(Instant::now());
+                env.net.send(&ClientMsg::Typing { place });
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.submit(env, place);
+                edit.request_focus();
+            }
+        });
+        let typing = |p: &&Person| self.typing.get(&p.id).is_some_and(|(at, _)| *at == place);
+        let names: Vec<_> = self
+            .people
+            .iter()
+            .filter(typing)
+            .map(|p| p.name.as_str())
+            .collect();
         let text = match names[..] {
             [] => String::new(),
             [name] => format!("{name} is typing"),
@@ -643,48 +1260,100 @@ impl Session {
         ui.add(egui::Label::new(RichText::new(text).small().color(dim(ui))).truncate());
     }
 
-    fn voice_view(&mut self, ui: &mut Ui, env: &Env, room: usize) {
-        self.header(ui, format!("🔊 {}", self.voice_rooms[room]), |_, _| {});
-        let here = self.voice_room() == Some(room);
-        egui::Panel::bottom("call controls").frame(card(ui, 12)).show_separator_line(false).show(ui, |ui| {
-            // A centered row needs its width up front.
-            let width = if here { 4.0 * 44.0 + 3.0 * 10.0 } else { 130.0 };
-            ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - width) / 2.0);
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if !here {
-                    if ui.add(primary(ui, "Join voice").min_size(vec2(130.0, 44.0))).clicked() {
-                        self.join_voice(env, room);
-                    }
-                    return;
-                }
-                self.mic_buttons(ui, env, 44.0);
-                let sharing = self.share.is_some();
-                let color = sharing.then(|| live(ui));
-                if icon(ui, "🖥", if sharing { "Stop sharing" } else { "Share screen" }, color, 44.0).clicked() {
-                    if sharing { self.stop_share(env.net) } else { self.pick_screen(env, &ui.ctx().clone()) }
-                }
-                let red = Some(alert(ui));
-                if icon(ui, "📞", "Leave voice", red, 44.0).clicked() {
-                    self.leave_voice(env);
-                }
+    fn submit(&mut self, env: &Env, place: Place) {
+        let text = std::mem::take(self.draft());
+        self.typing_sent = None;
+        if let Some(path) = self.attached.take() {
+            self.files.send(path, place, text, self.reply.take());
+        } else if text.trim().is_empty() {
+        } else if let Some(id) = self.editing.take() {
+            env.net.send(&ClientMsg::Edit { id, text });
+        } else {
+            env.net.send(&ClientMsg::Chat {
+                place,
+                text,
+                reply: self.reply.take(),
+                file: None,
             });
-        });
-        let frame = Frame::new().outer_margin(Margin::symmetric(0, 8));
-        egui::CentralPanel::default().frame(frame).show(ui, |ui| self.tiles(ui, env, room));
+        }
     }
 
-    fn tiles(&mut self, ui: &mut Ui, env: &Env, room: usize) {
-        let mut shown: Vec<_> = self.people.iter().filter(|p| p.voice == Some(room)).collect();
+    fn voice_view(&mut self, ui: &mut Ui, env: &Env, room: u32) {
+        let title = format!("🔊 {}", self.room_name_of(room));
+        self.header(ui, env, title, Some(room), |_, _| {});
+        let here = self.voice_room() == Some(room);
+        egui::Panel::bottom("call controls")
+            .frame(card(ui, 12))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                // A centered row needs its width up front.
+                let width = if here { 4.0 * 44.0 + 3.0 * 10.0 } else { 130.0 };
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - width) / 2.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if !here {
+                        if ui
+                            .add(primary(ui, "Join voice").min_size(vec2(130.0, 44.0)))
+                            .clicked()
+                        {
+                            self.join_voice(env, room);
+                        }
+                        return;
+                    }
+                    self.mic_buttons(ui, env, 44.0);
+                    let sharing = self.share.is_some();
+                    let color = sharing.then(|| live(ui));
+                    if icon(
+                        ui,
+                        "🖥",
+                        if sharing {
+                            "Stop sharing"
+                        } else {
+                            "Share screen"
+                        },
+                        color,
+                        44.0,
+                    )
+                    .clicked()
+                    {
+                        if sharing {
+                            self.stop_share(env.net)
+                        } else {
+                            self.pick_screen(env, &ui.ctx().clone())
+                        }
+                    }
+                    let red = Some(alert(ui));
+                    if icon(ui, "📞", "Leave voice", red, 44.0).clicked() {
+                        self.leave_voice(env);
+                    }
+                });
+            });
+        let frame = Frame::new().outer_margin(Margin::symmetric(0, 8));
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.tiles(ui, env, room));
+    }
+
+    fn tiles(&mut self, ui: &mut Ui, env: &Env, room: u32) {
+        let mut shown: Vec<_> = self
+            .people
+            .iter()
+            .filter(|p| p.voice == Some(room))
+            .collect();
         if shown.is_empty() {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Nobody is here yet").color(dim(ui))));
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Nobody is here yet").color(dim(ui)))
+            });
             return;
         }
         if let Some(one) = shown.iter().find(|p| Some(p.id) == self.enlarged) {
             shown = vec![one];
         }
         let mut clicked = None;
-        for (rect, p) in grid(ui.available_rect_before_wrap(), shown.len()).into_iter().zip(&shown) {
+        for (rect, p) in grid(ui.available_rect_before_wrap(), shown.len())
+            .into_iter()
+            .zip(&shown)
+        {
             let tile = ui.interact(rect, ui.id().with(p.id), Sense::click());
             tile.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
             if tile.clicked() {
@@ -696,24 +1365,49 @@ impl Session {
                 let inside = rect.shrink(6.0);
                 let size = screen.size_vec2();
                 let size = size * (inside.width() / size.x).min(inside.height() / size.y);
-                egui::Image::new(screen).corner_radius(10).paint_at(ui, Rect::from_center_size(rect.center(), size));
+                egui::Image::new(screen)
+                    .corner_radius(10)
+                    .paint_at(ui, Rect::from_center_size(rect.center(), size));
             } else {
                 let size = (rect.height() * 0.4).min(rect.width() * 0.4).min(110.0);
-                paint_avatar(ui.painter(), Rect::from_center_size(rect.center(), vec2(size, size)), &p.name, None);
+                paint_avatar(
+                    ui.painter(),
+                    Rect::from_center_size(rect.center(), vec2(size, size)),
+                    &p.name,
+                    None,
+                );
             }
             if speaking || tile.has_focus() {
                 let color = if speaking { live(ui) } else { accent(ui) };
-                ui.painter().rect_stroke(rect, 16, (2.5, color), egui::StrokeKind::Inside);
+                ui.painter()
+                    .rect_stroke(rect, 16, (2.5, color), egui::StrokeKind::Inside);
             }
-            let mark = if p.deaf { " 🎧" } else if p.muted { " 🔇" } else { "" };
+            let mark = if p.deaf {
+                " 🎧"
+            } else if p.muted {
+                " 🔇"
+            } else {
+                ""
+            };
             let name = format!("{}{mark}", p.name);
-            let text = ui.painter().layout_no_wrap(name, FontId::proportional(14.0), Color32::WHITE);
-            let label = Align2::LEFT_BOTTOM.anchor_size(rect.left_bottom() + vec2(12.0, -12.0), text.size() + vec2(16.0, 8.0));
-            ui.painter().rect_filled(label, 8, Color32::from_black_alpha(170));
-            ui.painter().galley(label.min + vec2(8.0, 4.0), text, Color32::WHITE);
+            let text =
+                ui.painter()
+                    .layout_no_wrap(name, FontId::proportional(14.0), Color32::WHITE);
+            let label = Align2::LEFT_BOTTOM.anchor_size(
+                rect.left_bottom() + vec2(12.0, -12.0),
+                text.size() + vec2(16.0, 8.0),
+            );
+            ui.painter()
+                .rect_filled(label, 8, Color32::from_black_alpha(170));
+            ui.painter()
+                .galley(label.min + vec2(8.0, 4.0), text, Color32::WHITE);
         }
         if clicked.is_some() {
-            self.enlarged = if self.enlarged == clicked { None } else { clicked };
+            self.enlarged = if self.enlarged == clicked {
+                None
+            } else {
+                clicked
+            };
         }
     }
 
@@ -736,16 +1430,120 @@ impl Session {
             self.picker.clear();
         }
     }
+
+    fn ask_window(&mut self, ctx: &egui::Context, env: &Env) {
+        let Some(ask) = self.ask else { return };
+        let (question, detail, yes, msg) = match ask {
+            Ask::DeleteRoom(id) => (
+                format!("Delete {}?", self.room_name_of(id)),
+                "Everything in it is deleted for everyone. This cannot be undone.",
+                "Delete room",
+                ClientMsg::DeleteRoom { id },
+            ),
+            Ask::Ban(id) => (
+                format!("Ban {}?", self.name(id)),
+                "They are disconnected and cannot log in until the ban is lifted. Their messages stay.",
+                "Ban",
+                ClientMsg::Ban { id, banned: true },
+            ),
+        };
+        let modal = egui::Modal::new("ask".into()).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new(question).size(18.0).strong());
+            ui.label(detail);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new(yes).strong().color(alert(ui)))
+                    .clicked()
+                {
+                    env.net.send(&msg);
+                    self.ask = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.ask = None;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.ask = None;
+        }
+    }
+
+    fn zoom_window(&mut self, ctx: &egui::Context) {
+        let Some(file) = self.zoomed.clone() else {
+            return;
+        };
+        let Preview::Ready(texture) = self.files.preview(&file.id) else {
+            return;
+        };
+        let modal = egui::Modal::new("zoom".into()).show(ctx, |ui| {
+            let screen = ctx.content_rect().size();
+            ui.add(
+                egui::Image::new(&texture)
+                    .max_size(screen * 0.8 - vec2(0.0, 40.0))
+                    .corner_radius(8)
+                    .alt_text(&file.name),
+            );
+            ui.horizontal(|ui| {
+                ui.label(format!("{}  {}", file.name, size(file.size)));
+                if ui.button("Save").clicked() {
+                    self.files.save(&file);
+                }
+                ui.button("Close").clicked()
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.zoomed = None;
+        }
+    }
+
+    /// Drawn last, above every window.
+    pub fn toast(&mut self, ctx: &egui::Context) {
+        self.toast
+            .take_if(|(_, since)| since.elapsed() > Duration::from_secs(6));
+        let Some((text, _)) = &self.toast else { return };
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let area = egui::Area::new("toast".into())
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -90.0));
+        area.interactable(false).show(ctx, |ui| {
+            card(ui, 14)
+                .stroke((1.0, accent(ui)))
+                .show(ui, |ui| ui.label(text));
+        });
+    }
+}
+
+/// One line of the sidebar. True when clicked.
+fn row(ui: &mut Ui, mark: RichText, name: &str, selected: bool, unread: Option<&u32>) -> bool {
+    let label = match (selected, unread) {
+        (true, _) => RichText::new(name).strong().color(accent(ui)),
+        (false, Some(_)) => RichText::new(name).strong(),
+        (false, None) => RichText::new(name).color(dim(ui)),
+    };
+    let badge = RichText::new(unread.map_or(String::new(), |n| n.to_string()))
+        .strong()
+        .color(accent(ui));
+    let button = egui::Button::new((mark, label, egui::Atom::grow(), badge)).selected(selected);
+    ui.add(
+        button
+            .frame_when_inactive(selected)
+            .min_size(vec2(ui.available_width(), 34.0)),
+    )
+    .clicked()
 }
 
 fn status_marks(ui: &mut Ui, p: &Person) {
     for (on, glyph, hint) in [(p.deaf, "🎧", "Deafened"), (p.muted, "🔇", "Muted")] {
         if on {
-            ui.label(RichText::new(glyph).small().color(alert(ui))).on_hover_text(hint);
+            ui.label(RichText::new(glyph).small().color(alert(ui)))
+                .on_hover_text(hint);
         }
     }
     if p.sharing {
-        ui.label(RichText::new("🖥").small().color(live(ui))).on_hover_text("Sharing a screen");
+        ui.label(RichText::new("🖥").small().color(live(ui)))
+            .on_hover_text("Sharing a screen");
     }
 }
 

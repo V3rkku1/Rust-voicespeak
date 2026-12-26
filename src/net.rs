@@ -19,6 +19,9 @@ use voicespeak::*;
 pub enum Event {
     Msg(ServerMsg),
     ShareFailed(String),
+    Notice(String),
+    /// The user chose this file to send.
+    Picked(std::path::PathBuf),
     Closed(String),
 }
 
@@ -36,11 +39,17 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn connect(url: String, name: String, password: String, ctx: Context) -> Self {
+    pub fn connect(url: String, enter: &ClientMsg, ctx: Context) -> Self {
         let (out, out_rx) = tokio_mpsc::channel(256);
         let (events_tx, events) = mpsc::channel();
-        let net = Net { out, events, events_tx, mixer: Default::default(), frames: Default::default() };
-        net.send(&ClientMsg::Join { name, password });
+        let net = Net {
+            out,
+            events,
+            events_tx,
+            mixer: Default::default(),
+            frames: Default::default(),
+        };
+        net.send(enter);
         let (tx, mixer, frames) = (net.events_tx.clone(), net.mixer.clone(), net.frames.clone());
         thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
@@ -55,9 +64,13 @@ impl Net {
     }
 
     pub fn send(&self, msg: &ClientMsg) {
-        let text = serde_json::to_string(msg).expect("plain data serializes");
-        let _ = self.out.try_send(Message::text(text));
+        send(&self.out, msg);
     }
+}
+
+pub fn send(out: &Out, msg: &ClientMsg) {
+    let text = serde_json::to_string(msg).expect("plain data serializes");
+    let _ = out.try_send(Message::text(text));
 }
 
 async fn run(
@@ -92,12 +105,16 @@ async fn run(
         while let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(75), stream.next()).await {
             match msg {
                 Message::Text(text) => {
-                    let Ok(msg) = serde_json::from_str(&text) else { continue };
+                    let Ok(msg) = serde_json::from_str(&text) else {
+                        continue;
+                    };
                     match &msg {
                         ServerMsg::Welcome { id, .. } => me = *id,
                         ServerMsg::People(people) => {
                             let room = people.iter().find(|p| p.id == me).and_then(|p| p.voice);
-                            let here = people.iter().filter(|p| room.is_some() && p.voice == room && p.id != me);
+                            let here = people
+                                .iter()
+                                .filter(|p| room.is_some() && p.voice == room && p.id != me);
                             mixer.keep(&here.clone().map(|p| p.id).collect::<Vec<_>>());
                             video.keep(here.filter(|p| p.sharing).map(|p| p.id).collect());
                         }

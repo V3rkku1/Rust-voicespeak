@@ -1,25 +1,49 @@
 [package]
 name = "voicespeak"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 default-run = "voicespeak"
 
+[[bin]]
+name = "voicespeak"
+path = "src/main.rs"
+required-features = ["app"]
+
+[[bin]]
+name = "voicespeak-server"
+path = "src/server/main.rs"
+required-features = ["server"]
+
+# Building only the server skips every audio, video and window library.
+[features]
+default = ["app", "server"]
+app = [
+    "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:image", "dep:nnnoiseless", "dep:openh264", "dep:opus",
+    "dep:rfd", "dep:rustls", "dep:tokio-tungstenite", "dep:ureq", "dep:xcap",
+]
+server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
+
 [dependencies]
-axum = { version = "0.8", features = ["ws"] }
-cpal = "0.18"
-eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+argon2 = { version = "0.5", features = ["std"], optional = true }
+axum = { version = "0.8", features = ["ws"], optional = true }
+cpal = { version = "0.18", optional = true }
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"], optional = true }
 futures-util = "0.3"
-image = { version = "0.25", default-features = false }
-nnnoiseless = { version = "0.5", default-features = false }
-openh264 = "0.9"
-opus = "0.4"
-# Only here to pick the TLS crypto backend that tokio-tungstenite uses.
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+global-hotkey = { version = "0.7", optional = true }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
+nnnoiseless = { version = "0.5", default-features = false, optional = true }
+openh264 = { version = "0.9", optional = true }
+opus = { version = "0.4", optional = true }
+rfd = { version = "0.15", optional = true }
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+# Only here to pick the TLS crypto backend that tokio-tungstenite and ureq use.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
-xcap = "0.11"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"], optional = true }
+ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"], optional = true }
+xcap = { version = "0.11", optional = true }
 
 # Unoptimised audio and video code is too slow for live calls.
 [profile.dev.package."*"]

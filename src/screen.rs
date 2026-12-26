@@ -46,7 +46,13 @@ impl Drop for Share {
     }
 }
 
-pub fn share(monitor: u32, quality: Quality, out: Out, events: mpsc::Sender<Event>, ctx: Context) -> Share {
+pub fn share(
+    monitor: u32,
+    quality: Quality,
+    out: Out,
+    events: mpsc::Sender<Event>,
+    ctx: Context,
+) -> Share {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
@@ -78,11 +84,18 @@ fn fit(image: RgbaImage, max_width: u32) -> RgbaImage {
     let (w, h) = image.dimensions();
     let width = w.min(max_width);
     let (tw, th) = (width & !1, (h as u64 * width as u64 / w as u64) as u32 & !1);
-    if (tw, th) == (w, h) { image } else { imageops::thumbnail(&image, tw, th) }
+    if (tw, th) == (w, h) {
+        image
+    } else {
+        imageops::thumbnail(&image, tw, th)
+    }
 }
 
 fn capture(id: u32, quality: Quality, out: &Out, stop: &AtomicBool) -> Result<(), Box<dyn Error>> {
-    let monitor = Monitor::all()?.into_iter().find(|m| m.id().is_ok_and(|i| i == id)).ok_or("screen is gone")?;
+    let monitor = Monitor::all()?
+        .into_iter()
+        .find(|m| m.id().is_ok_and(|i| i == id))
+        .ok_or("screen is gone")?;
     let mut encoder = encoder(quality.fps())?;
     while !stop.load(Relaxed) {
         let start = Instant::now();
@@ -92,14 +105,20 @@ fn capture(id: u32, quality: Quality, out: &Out, stop: &AtomicBool) -> Result<()
             let size = (image.width() as usize, image.height() as usize);
             let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, size));
             let encoded = encoder.encode(&yuv)?;
-            let kind = if encoded.frame_type() == FrameType::IDR { VIDEO_KEY } else { VIDEO };
+            let kind = if encoded.frame_type() == FrameType::IDR {
+                VIDEO_KEY
+            } else {
+                VIDEO
+            };
             let mut data = vec![kind];
             encoded.write_vec(&mut data);
             if data.len() > 1 && !stop.load(Relaxed) {
                 let _ = out.try_send(Message::binary(data));
             }
         }
-        thread::sleep(Duration::from_secs_f64(1.0 / quality.fps() as f64).saturating_sub(start.elapsed()));
+        thread::sleep(
+            Duration::from_secs_f64(1.0 / quality.fps() as f64).saturating_sub(start.elapsed()),
+        );
     }
     Ok(())
 }
@@ -142,7 +161,9 @@ pub fn decoder(frames: Frames, ctx: Context) -> VideoIn {
                 }
                 Job::Frame { id, key, data } => {
                     let behind = queued.fetch_sub(1, Relaxed) > 30;
-                    let Some(decoder) = decoders.get_mut(&id) else { continue };
+                    let Some(decoder) = decoders.get_mut(&id) else {
+                        continue;
+                    };
                     if behind {
                         *decoder = None;
                         continue;
@@ -176,7 +197,10 @@ mod tests {
 
     #[test]
     fn screen_survives_the_codec() {
-        let image = fit(RgbaImage::from_pixel(2561, 1441, image::Rgba([200, 40, 40, 255])), 1920);
+        let image = fit(
+            RgbaImage::from_pixel(2561, 1441, image::Rgba([200, 40, 40, 255])),
+            1920,
+        );
         assert_eq!(image.dimensions(), (1920, 1080));
         let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, (1920, 1080)));
         let mut encoder = encoder(15).unwrap();
@@ -191,6 +215,9 @@ mod tests {
         let shown = shown.unwrap();
         assert_eq!(shown.size, [1920, 1080]);
         let [r, g, b, _] = shown.pixels[1000].to_array();
-        assert!(r.abs_diff(200) < 12 && g.abs_diff(40) < 12 && b.abs_diff(40) < 12, "{r} {g} {b}");
+        assert!(
+            r.abs_diff(200) < 12 && g.abs_diff(40) < 12 && b.abs_diff(40) < 12,
+            "{r} {g} {b}"
+        );
     }
 }

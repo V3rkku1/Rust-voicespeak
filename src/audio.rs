@@ -47,6 +47,11 @@ pub struct Controls {
     pub muted: AtomicBool,
     pub deaf: AtomicBool,
     pub denoise: AtomicBool,
+    /// Transmit only while the push-to-talk key is down.
+    pub push_to_talk: AtomicBool,
+    /// The key as seen system-wide, and as seen by our own window.
+    pub talk_global: AtomicBool,
+    pub talk_focused: AtomicBool,
     /// Set when a device stopped working, for example because it was unplugged.
     pub failed: AtomicBool,
     gain: AtomicF32,
@@ -66,13 +71,22 @@ impl Controls {
     fn on_error(self: Arc<Self>) -> impl FnMut(cpal::Error) {
         move |e| {
             // The stream keeps running after these.
-            if !matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged) {
+            if !matches!(
+                e.kind(),
+                ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
+            ) {
                 self.failed.store(true, Relaxed);
             }
         }
     }
-    pub fn silent(&self) -> bool {
+    /// Turned off by the user, as others see it.
+    pub fn off(&self) -> bool {
         self.muted.load(Relaxed) || self.deaf.load(Relaxed)
+    }
+    /// Not transmitting right now.
+    pub fn silent(&self) -> bool {
+        let talk = self.talk_global.load(Relaxed) || self.talk_focused.load(Relaxed);
+        self.off() || (self.push_to_talk.load(Relaxed) && !talk)
     }
 }
 
@@ -100,16 +114,28 @@ impl Mixer {
             if !speakers.contains_key(id)
                 && let Ok(decoder) = opus::Decoder::new(RATE as u32, opus::Channels::Mono)
             {
-                speakers.insert(*id, Speaker { decoder, buffer: VecDeque::new(), playing: false, loud: None });
+                speakers.insert(
+                    *id,
+                    Speaker {
+                        decoder,
+                        buffer: VecDeque::new(),
+                        playing: false,
+                        loud: None,
+                    },
+                );
             }
         }
     }
 
     pub fn push(&self, id: u32, packet: &[u8]) {
         let mut speakers = self.speakers.lock().unwrap();
-        let Some(s) = speakers.get_mut(&id) else { return };
+        let Some(s) = speakers.get_mut(&id) else {
+            return;
+        };
         let mut pcm = [0.0; FRAME * 6];
-        let Ok(n) = s.decoder.decode_float(packet, &mut pcm, false) else { return };
+        let Ok(n) = s.decoder.decode_float(packet, &mut pcm, false) else {
+            return;
+        };
         if loudness(&pcm[..n]) > SPEAKING {
             s.loud = Some(Instant::now());
         }
@@ -125,7 +151,12 @@ impl Mixer {
     }
 
     pub fn volume(&self, id: u32) -> f32 {
-        self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0)
+        self.volumes
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(1.0)
     }
 
     pub fn set_volume(&self, id: u32, volume: f32) {
@@ -161,7 +192,12 @@ struct Resampler {
 
 impl Resampler {
     fn new(from: usize, to: usize) -> Self {
-        Self { step: from as f64 / to as f64, pos: 1.0, a: 0.0, b: 0.0 }
+        Self {
+            step: from as f64 / to as f64,
+            pos: 1.0,
+            a: 0.0,
+            b: 0.0,
+        }
     }
 
     /// Next output sample, or `None` when `pull` runs dry; it then continues on the next call.
@@ -205,7 +241,10 @@ impl Drop for Running {
 /// Names of the microphones, then of the speakers.
 pub fn devices() -> [Vec<String>; 2] {
     let host = cpal::default_host();
-    [host.input_devices().map(names).unwrap_or_default(), host.output_devices().map(names).unwrap_or_default()]
+    [
+        host.input_devices().map(names).unwrap_or_default(),
+        host.output_devices().map(names).unwrap_or_default(),
+    ]
 }
 
 fn names(devices: impl Iterator<Item = cpal::Device>) -> Vec<String> {
@@ -220,22 +259,48 @@ fn name(device: &cpal::Device) -> Option<String> {
 }
 
 /// Opens the named microphone, or the default one when it is unset or unplugged. Without `out` it only measures.
-pub fn open_mic(chosen: &Option<String>, out: Option<Out>, controls: Arc<Controls>) -> Result<Running, Error> {
+pub fn open_mic(
+    chosen: &Option<String>,
+    out: Option<Out>,
+    controls: Arc<Controls>,
+) -> Result<Running, Error> {
     let host = cpal::default_host();
-    let named = chosen.as_ref().and_then(|c| host.input_devices().ok()?.find(|d| name(d).as_ref() == Some(c)));
-    let device = named.or_else(|| host.default_input_device()).ok_or("No microphone found")?;
+    let named = chosen.as_ref().and_then(|c| {
+        host.input_devices()
+            .ok()?
+            .find(|d| name(d).as_ref() == Some(c))
+    });
+    let device = named
+        .or_else(|| host.default_input_device())
+        .ok_or("No microphone found")?;
     let config = device.default_input_config()?;
-    let stream = for_format!(config.sample_format(), record(&device, config, out, controls))?;
+    let stream = for_format!(
+        config.sample_format(),
+        record(&device, config, out, controls)
+    )?;
     stream.play()?;
     Ok(Running(Some(stream)))
 }
 
-pub fn open_speakers(chosen: &Option<String>, mixer: Arc<Mixer>, controls: Arc<Controls>) -> Result<Running, Error> {
+pub fn open_speakers(
+    chosen: &Option<String>,
+    mixer: Arc<Mixer>,
+    controls: Arc<Controls>,
+) -> Result<Running, Error> {
     let host = cpal::default_host();
-    let named = chosen.as_ref().and_then(|c| host.output_devices().ok()?.find(|d| name(d).as_ref() == Some(c)));
-    let device = named.or_else(|| host.default_output_device()).ok_or("No speakers found")?;
+    let named = chosen.as_ref().and_then(|c| {
+        host.output_devices()
+            .ok()?
+            .find(|d| name(d).as_ref() == Some(c))
+    });
+    let device = named
+        .or_else(|| host.default_output_device())
+        .ok_or("No speakers found")?;
     let config = device.default_output_config()?;
-    let stream = for_format!(config.sample_format(), play(&device, config, mixer, controls))?;
+    let stream = for_format!(
+        config.sample_format(),
+        play(&device, config, mixer, controls)
+    )?;
     stream.play()?;
     Ok(Running(Some(stream)))
 }
@@ -259,14 +324,17 @@ fn record<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let mut encoder = opus::Encoder::new(RATE as u32, opus::Channels::Mono, opus::Application::Voip)?;
+    let mut encoder =
+        opus::Encoder::new(RATE as u32, opus::Channels::Mono, opus::Application::Voip)?;
     let channels = config.channels() as usize;
     let mut resampler = Resampler::new(config.sample_rate() as usize, RATE);
     let mut frame = Vec::with_capacity(FRAME);
     let mut denoiser = DenoiseState::new();
     let on_error = controls.clone().on_error();
     let on_audio = move |data: &[T], _: &_| {
-        let mut input = data.chunks(channels).map(|c| c.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32);
+        let mut input = data
+            .chunks(channels)
+            .map(|c| c.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32);
         while let Some(sample) = resampler.next(|| input.next()) {
             frame.push(sample);
             if frame.len() < FRAME {
@@ -276,7 +344,9 @@ where
                 suppress_noise(&mut denoiser, &mut frame);
             }
             let gain = controls.gain.get();
-            frame.iter_mut().for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
+            frame
+                .iter_mut()
+                .for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
             controls.level.set(loudness(&frame));
             // On a stalled uplink drop voice instead of sending it late.
             if let Some(out) = &out
@@ -304,7 +374,11 @@ fn play<T: SizedSample + FromSample<f32>>(
     let mut used = block.len();
     let on_error = controls.clone().on_error();
     let on_audio = move |data: &mut [T], _: &_| {
-        let volume = if controls.deaf.load(Relaxed) { 0.0 } else { controls.volume.get() };
+        let volume = if controls.deaf.load(Relaxed) {
+            0.0
+        } else {
+            controls.volume.get()
+        };
         for out in data.chunks_mut(channels) {
             let sample = resampler.next(|| {
                 if used == block.len() {
@@ -314,7 +388,9 @@ fn play<T: SizedSample + FromSample<f32>>(
                 used += 1;
                 Some(block[used - 1])
             });
-            out.fill(T::from_sample((sample.unwrap_or(0.0) * volume).clamp(-1.0, 1.0)));
+            out.fill(T::from_sample(
+                (sample.unwrap_or(0.0) * volume).clamp(-1.0, 1.0),
+            ));
         }
     };
     Ok(device.build_output_stream(config.into(), on_audio, on_error, None)?)
@@ -336,7 +412,12 @@ mod tests {
             }
         }
         assert!(out.len().abs_diff(48_000) < 3);
-        assert!(out[10..].windows(2).all(|w| (w[1] - w[0] - 0.91875).abs() < 0.01), "ramp stays even");
+        assert!(
+            out[10..]
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 0.91875).abs() < 0.01),
+            "ramp stays even"
+        );
     }
 
     #[test]
@@ -355,16 +436,23 @@ mod tests {
             before = loudness(&frame);
             suppress_noise(&mut state, &mut frame);
         }
-        assert!(before > SPEAKING && loudness(&frame) < before / 30.0, "{before} became {}", loudness(&frame));
+        assert!(
+            before > SPEAKING && loudness(&frame) < before / 30.0,
+            "{before} became {}",
+            loudness(&frame)
+        );
     }
 
     #[test]
     fn mixer_plays_only_admitted_people() {
         let mixer = Mixer::default();
         mixer.keep(&[1]);
-        let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
         for f in 0..5 {
-            let tone: Vec<f32> = (0..FRAME).map(|i| ((f * FRAME + i) as f32 * 0.05).sin() * 0.5).collect();
+            let tone: Vec<f32> = (0..FRAME)
+                .map(|i| ((f * FRAME + i) as f32 * 0.05).sin() * 0.5)
+                .collect();
             let packet = encoder.encode_vec_float(&tone, 1000).unwrap();
             mixer.push(1, &packet);
             mixer.push(2, &packet);

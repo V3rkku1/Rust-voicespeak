@@ -1,0 +1,546 @@
+//! Everything that survives a restart: a SQLite database, and uploaded files next to it.
+use crate::Refused;
+use argon2::{
+    Argon2,
+    password_hash::{
+        PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+        rand_core::{OsRng, RngCore},
+    },
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use voicespeak::*;
+
+type Result<T> = std::result::Result<T, Refused>;
+
+pub struct Store {
+    db: Connection,
+    files: PathBuf,
+}
+
+pub struct User {
+    pub id: u32,
+    pub name: String,
+    pub role: Role,
+    pub banned: bool,
+}
+
+/// One stored message. `peer` is set for direct messages, `room` for the others.
+pub struct Stored {
+    pub id: u64,
+    pub room: Option<u32>,
+    pub author: u32,
+    pub peer: Option<u32>,
+}
+
+impl Stored {
+    /// The conversation as `viewer` sees it, or `None` if it is private to others.
+    pub fn place(&self, viewer: u32) -> Option<Place> {
+        match (self.room, self.peer) {
+            (Some(room), _) => Some(Place::Room(room)),
+            (None, Some(peer)) if viewer == self.author => Some(Place::Dm(peer)),
+            (None, Some(peer)) if viewer == peer => Some(Place::Dm(self.author)),
+            _ => None,
+        }
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn random_id() -> String {
+    let mut bytes = [0; 16];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Slow on purpose, so call it away from the async threads.
+pub fn hash(password: &str) -> String {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("default parameters are valid")
+        .to_string()
+}
+
+pub fn matches(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash).is_ok_and(|h| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &h)
+            .is_ok()
+    })
+}
+
+const ROLES: [Role; 3] = [Role::Member, Role::Moderator, Role::Owner];
+
+fn user(row: &Row) -> rusqlite::Result<User> {
+    let role = ROLES[row.get::<_, usize>(2)?.min(ROLES.len() - 1)];
+    Ok(User {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role,
+        banned: row.get(3)?,
+    })
+}
+
+const SCHEMA: &str = "
+CREATE TABLE users(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, key TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
+    role INTEGER NOT NULL, banned INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE rooms(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, voice INTEGER NOT NULL);
+CREATE TABLE messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, room INTEGER REFERENCES rooms ON DELETE CASCADE,
+    author INTEGER NOT NULL REFERENCES users, peer INTEGER REFERENCES users,
+    text TEXT NOT NULL, time INTEGER NOT NULL, edited INTEGER NOT NULL DEFAULT 0, reply INTEGER);
+CREATE INDEX by_room ON messages(room, id);
+CREATE INDEX by_people ON messages(peer, author, id);
+CREATE TABLE reactions(
+    message INTEGER NOT NULL REFERENCES messages ON DELETE CASCADE, reaction INTEGER NOT NULL, user INTEGER NOT NULL,
+    PRIMARY KEY(message, reaction, user)) WITHOUT ROWID;
+CREATE TABLE files(
+    id TEXT PRIMARY KEY, message INTEGER REFERENCES messages ON DELETE SET NULL, owner INTEGER NOT NULL,
+    name TEXT NOT NULL, size INTEGER NOT NULL, time INTEGER NOT NULL);
+CREATE INDEX by_message ON files(message);
+-- time 0 makes the next sweep remove it.
+CREATE TRIGGER file_orphaned AFTER UPDATE OF message ON files WHEN new.message IS NULL BEGIN
+    UPDATE files SET time = 0 WHERE id = new.id;
+END;
+CREATE TABLE reads(
+    user INTEGER NOT NULL, direct INTEGER NOT NULL, place INTEGER NOT NULL, last INTEGER NOT NULL,
+    PRIMARY KEY(user, direct, place)) WITHOUT ROWID;
+INSERT INTO rooms(name, voice) VALUES ('lobby', 0), ('games', 0), ('music', 0), ('lounge', 1), ('game night', 1), ('focus', 1);
+PRAGMA user_version = 1;
+";
+
+impl Store {
+    pub fn open(dir: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let files = dir.join("files");
+        fs::create_dir_all(&files)?;
+        Self::new(Connection::open(dir.join("voicespeak.db"))?, files)
+    }
+
+    pub fn new(
+        db: Connection,
+        files: PathBuf,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        )?;
+        match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
+            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
+            1 => {}
+            newer => {
+                return Err(
+                    format!("the database is version {newer}, made by a newer server").into(),
+                );
+            }
+        }
+        Ok(Self { db, files })
+    }
+
+    // Accounts
+
+    pub fn users(&self) -> Result<Vec<User>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id, name, role, banned FROM users ORDER BY key")?;
+        Ok(query
+            .query_map([], user)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn user(&self, id: u32) -> Result<User> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT id, name, role, banned FROM users WHERE id = ?",
+                [id],
+                user,
+            )
+            .optional()?;
+        found.ok_or("That account does not exist".into())
+    }
+
+    /// The account and its password hash.
+    pub fn find_user(&self, name: &str) -> Result<Option<(User, String)>> {
+        let sql = "SELECT id, name, role, banned, password FROM users WHERE key = ?";
+        Ok(self
+            .db
+            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(4)?)))
+            .optional()?)
+    }
+
+    pub fn add_user(&mut self, name: &str, hash: &str) -> Result<u32> {
+        if self.find_user(name)?.is_some() {
+            return Err("That name is taken".into());
+        }
+        let tx = self.db.transaction()?;
+        let first: bool =
+            tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+        let role = if first { Role::Owner } else { Role::Member };
+        tx.execute(
+            "INSERT INTO users(name, key, password, role) VALUES (?, ?, ?, ?)",
+            params![name, name.to_lowercase(), hash, role as u32],
+        )?;
+        let id = tx.last_insert_rowid() as u32;
+        // What was written before someone joined does not count as unread.
+        tx.execute("INSERT INTO reads SELECT ?, 0, room, MAX(id) FROM messages WHERE room IS NOT NULL GROUP BY room", [id])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn rename_user(&self, id: u32, name: &str) -> Result<()> {
+        if self.find_user(name)?.is_some_and(|(u, _)| u.id != id) {
+            return Err("That name is taken".into());
+        }
+        self.db.execute(
+            "UPDATE users SET name = ?, key = ? WHERE id = ?",
+            params![name, name.to_lowercase(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_password(&self, id: u32, hash: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE users SET password = ? WHERE id = ?",
+            params![hash, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn password(&self, id: u32) -> Result<String> {
+        Ok(self
+            .db
+            .query_row("SELECT password FROM users WHERE id = ?", [id], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub fn set_role(&self, id: u32, role: Role) -> Result<()> {
+        self.db.execute(
+            "UPDATE users SET role = ? WHERE id = ?",
+            params![role as u32, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_banned(&self, id: u32, banned: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE users SET banned = ? WHERE id = ?",
+            params![banned, id],
+        )?;
+        Ok(())
+    }
+
+    // Rooms
+
+    pub fn rooms(&self) -> Result<Vec<Room>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id, name, voice FROM rooms ORDER BY id")?;
+        let room = |r: &Row| {
+            Ok(Room {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                voice: r.get(2)?,
+            })
+        };
+        Ok(query
+            .query_map([], room)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_room(&self, name: &str, voice: bool) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO rooms(name, voice) VALUES (?, ?)",
+            params![name, voice],
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_room(&self, id: u32, name: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE rooms SET name = ? WHERE id = ?", params![name, id])?;
+        Ok(())
+    }
+
+    pub fn delete_room(&self, id: u32) -> Result<()> {
+        self.db.execute("DELETE FROM rooms WHERE id = ?", [id])?;
+        self.db
+            .execute("DELETE FROM reads WHERE direct = 0 AND place = ?", [id])?;
+        self.sweep_files()
+    }
+
+    // Messages
+
+    pub fn message(&self, id: u64) -> Result<Stored> {
+        let sql = "SELECT id, room, author, peer FROM messages WHERE id = ?";
+        let row = |r: &Row| {
+            Ok(Stored {
+                id: r.get(0)?,
+                room: r.get(1)?,
+                author: r.get(2)?,
+                peer: r.get(3)?,
+            })
+        };
+        self.db
+            .query_row(sql, [id], row)
+            .optional()?
+            .ok_or("That message is gone".into())
+    }
+
+    pub fn add_message(
+        &mut self,
+        author: u32,
+        place: Place,
+        text: &str,
+        reply: Option<u64>,
+        file: Option<&str>,
+    ) -> Result<Stored> {
+        // Quoting copies text, so only quote from the same conversation.
+        if let Some(reply) = reply
+            && self.message(reply)?.place(author) != Some(place)
+        {
+            return Err("That message is gone".into());
+        }
+        let (room, peer) = match place {
+            Place::Room(room) => (Some(room), None),
+            Place::Dm(peer) => (None, Some(peer)),
+        };
+        let tx = self.db.transaction()?;
+        let sql =
+            "INSERT INTO messages(room, author, peer, text, time, reply) VALUES (?, ?, ?, ?, ?, ?)";
+        tx.execute(sql, params![room, author, peer, text, now(), reply])?;
+        let id = tx.last_insert_rowid() as u64;
+        if let Some(file) = file {
+            let sql = "UPDATE files SET message = ? WHERE id = ? AND owner = ? AND message IS NULL";
+            if tx.execute(sql, params![id, file, author])? == 0 {
+                return Err("That upload is gone, try again".into());
+            }
+        }
+        tx.commit()?;
+        Ok(Stored {
+            id,
+            room,
+            author,
+            peer,
+        })
+    }
+
+    pub fn edit_message(&self, id: u64, text: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE messages SET text = ?, edited = 1 WHERE id = ?",
+            params![text, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_message(&self, id: u64) -> Result<()> {
+        self.db.execute("DELETE FROM messages WHERE id = ?", [id])?;
+        self.sweep_files()
+    }
+
+    pub fn react(&self, id: u64, reaction: usize, user: u32) -> Result<()> {
+        let key = params![id, reaction, user];
+        if self.db.execute(
+            "DELETE FROM reactions WHERE message = ? AND reaction = ? AND user = ?",
+            key,
+        )? == 0
+        {
+            self.db.execute(
+                "INSERT INTO reactions(message, reaction, user) VALUES (?, ?, ?)",
+                key,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The newest messages before `before` that contain `search`, oldest first.
+    pub fn history(
+        &self,
+        viewer: u32,
+        place: Place,
+        before: Option<u64>,
+        search: &str,
+    ) -> Result<Vec<Chat>> {
+        let (condition, other) = match place {
+            Place::Room(room) => ("m.room = ?1 AND ?2 = ?2", room),
+            Place::Dm(peer) => (
+                "((m.peer = ?1 AND m.author = ?2) OR (m.peer = ?2 AND m.author = ?1))",
+                peer,
+            ),
+        };
+        // SQLite's lower() knows only ASCII, so searching for other letters is case-sensitive.
+        let filter = "AND m.id < ?3 AND (?4 = '' OR instr(lower(m.text), lower(?4)) > 0) ORDER BY m.id DESC LIMIT ?5";
+        let before = before.map_or(i64::MAX, |b| b as i64);
+        let mut chats = self.chats(
+            viewer,
+            &format!("{condition} {filter}"),
+            params![other, viewer, before, search, PAGE],
+        )?;
+        chats.reverse();
+        Ok(chats)
+    }
+
+    pub fn chat(&self, viewer: u32, id: u64) -> Result<Chat> {
+        self.chats(viewer, "m.id = ?1", params![id])?
+            .pop()
+            .ok_or("That message is gone".into())
+    }
+
+    fn chats(
+        &self,
+        viewer: u32,
+        condition: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<Chat>> {
+        let mut query = self.db.prepare_cached(&format!(
+            "SELECT m.id, m.room, m.author, m.peer, m.text, m.time, m.edited, m.reply, o.author, substr(o.text, 1, 100),
+                f.id, f.name, f.size
+            FROM messages m LEFT JOIN messages o ON o.id = m.reply LEFT JOIN files f ON f.message = m.id
+            WHERE {condition}"
+        ))?;
+        let mut reactions = self
+            .db
+            .prepare_cached("SELECT reaction, user FROM reactions WHERE message = ?")?;
+        let mut rows = query.query(params)?;
+        let mut chats = vec![];
+        while let Some(r) = rows.next()? {
+            let row = Stored {
+                id: r.get(0)?,
+                room: r.get(1)?,
+                author: r.get(2)?,
+                peer: r.get(3)?,
+            };
+            let Some(place) = row.place(viewer) else {
+                continue;
+            };
+            let original = r
+                .get::<_, Option<u32>>(8)?
+                .map(|author| Ok::<_, rusqlite::Error>((author, r.get(9)?)))
+                .transpose()?;
+            let file = r.get::<_, Option<String>>(10)?;
+            let mut chat = Chat {
+                id: row.id,
+                place,
+                author: row.author,
+                text: r.get(4)?,
+                time: r.get(5)?,
+                edited: r.get(6)?,
+                reply: r.get::<_, Option<u64>>(7)?.map(|_| Reply { original }),
+                file: file
+                    .map(|id| {
+                        Ok::<_, rusqlite::Error>(FileInfo {
+                            id,
+                            name: r.get(11)?,
+                            size: r.get(12)?,
+                        })
+                    })
+                    .transpose()?,
+                reactions: Default::default(),
+            };
+            let mut found = reactions.query([row.id])?;
+            while let Some(r) = found.next()? {
+                if let Some(who) = chat.reactions.get_mut(r.get::<_, usize>(0)?) {
+                    who.push(r.get(1)?);
+                }
+            }
+            chats.push(chat);
+        }
+        Ok(chats)
+    }
+
+    /// People this account has direct messages with.
+    pub fn dms(&self, me: u32) -> Result<Vec<u32>> {
+        let sql = "SELECT author FROM messages WHERE peer = ?1 UNION SELECT peer FROM messages WHERE author = ?1 AND peer IS NOT NULL";
+        let mut query = self.db.prepare_cached(sql)?;
+        Ok(query
+            .query_map([me], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_read(&self, me: u32, place: Place, id: u64) -> Result<()> {
+        let (direct, place) = match place {
+            Place::Room(room) => (false, room),
+            Place::Dm(peer) => (true, peer),
+        };
+        // Never past the newest message, or later ones would count as read.
+        let sql = "INSERT INTO reads SELECT ?1, ?2, ?3, MIN(?4, COALESCE(MAX(id), 0)) FROM messages WHERE true
+            ON CONFLICT DO UPDATE SET last = MAX(last, excluded.last)";
+        self.db.execute(sql, params![me, direct, place, id])?;
+        Ok(())
+    }
+
+    pub fn unread(&self, me: u32) -> Result<Vec<(Place, u32)>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT m.room, m.author, COUNT(*) FROM messages m
+            LEFT JOIN reads r ON r.user = ?1 AND r.direct = (m.room IS NULL) AND r.place = COALESCE(m.room, m.author)
+            WHERE (m.room IS NOT NULL OR m.peer = ?1) AND m.author != ?1 AND m.id > COALESCE(r.last, 0)
+            GROUP BY m.room, CASE WHEN m.room IS NULL THEN m.author END",
+        )?;
+        let row = |r: &Row| {
+            let place = r
+                .get::<_, Option<u32>>(0)?
+                .map_or(Place::Dm(r.get(1)?), Place::Room);
+            Ok((place, r.get(2)?))
+        };
+        Ok(query
+            .query_map([me], row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Files
+
+    /// Registers a file that `path_of` already holds.
+    pub fn add_file(&self, owner: u32, id: &str, name: &str, size: usize) -> Result<()> {
+        self.sweep_files()?;
+        let sql = "INSERT INTO files(id, owner, name, size, time) VALUES (?, ?, ?, ?, ?)";
+        self.db
+            .execute(sql, params![id, owner, name, size, now()])?;
+        Ok(())
+    }
+
+    pub fn path_of(&self, id: &str) -> PathBuf {
+        self.files.join(id)
+    }
+
+    /// Where the file is, if `viewer` can read the message it belongs to.
+    pub fn file_for(&self, viewer: u32, id: &str) -> Result<PathBuf> {
+        let message = self
+            .db
+            .query_row("SELECT message FROM files WHERE id = ?", [id], |r| {
+                r.get::<_, Option<u64>>(0)
+            })
+            .optional()?;
+        let message = message.flatten().ok_or("That file is gone")?;
+        self.message(message)?
+            .place(viewer)
+            .ok_or("That file is gone")?;
+        // The id comes from the database here, so it cannot point outside the folder.
+        Ok(self.path_of(id))
+    }
+
+    /// Deletes files whose message is gone, or that were uploaded over an hour ago and never sent.
+    fn sweep_files(&self) -> Result<()> {
+        let old = now().saturating_sub(3_600_000);
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id FROM files WHERE message IS NULL AND time < ?")?;
+        let ids = query
+            .query_map([old], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let _ = fs::remove_file(self.path_of(&id));
+            self.db.execute("DELETE FROM files WHERE id = ?", [id])?;
+        }
+        Ok(())
+    }
+}

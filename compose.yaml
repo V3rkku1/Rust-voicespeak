@@ -1,0 +1,22 @@
+services:
+  voicespeak:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      INVITE: ${INVITE:?set INVITE in the .env file}
+    volumes:
+      - data:/data
+
+  # Gets and renews the HTTPS certificate for DOMAIN by itself.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in the .env file} --to voicespeak:3000
+    ports: ["80:80", "443:443"]
+    volumes:
+      - certificates:/data
+
+volumes:
+  data:
+  certificates:
