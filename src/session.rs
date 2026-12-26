@@ -5,6 +5,7 @@ use crate::{
     net::Net,
     screen::{Quality, Share},
     settings::{Settings, percent, quality},
+    text,
     theme::{
         accent, alert, avatar, card, dim, heading, icon, live, look, paint_avatar, panel, primary,
     },
@@ -38,6 +39,7 @@ pub enum Want {
     LogOut,
     /// Remember this screen quality.
     Quality(Quality),
+    Chime(&'static [f32]),
 }
 
 struct Screen {
@@ -56,6 +58,7 @@ enum Action {
     Reply(u64),
     Edit(u64),
     Delete(u64),
+    Pin(u64),
     React(u64, usize),
     Older,
     Save(FileInfo),
@@ -90,7 +93,14 @@ pub struct Session {
     reply: Option<u64>,
     editing: Option<u64>,
     search: String,
+    /// Only pinned messages are shown.
+    pins: bool,
+    /// What the search or `pins` brought up.
     found: Vec<Chat>,
+    /// What is typed in the window for going somewhere, while it is open.
+    going: Option<String>,
+    /// Whether V was down in the last frame.
+    v_down: bool,
     hide_people: bool,
     typing: HashMap<u32, (Place, Instant)>,
     typing_sent: Option<Instant>,
@@ -180,7 +190,10 @@ impl Session {
             reply: None,
             editing: None,
             search: String::new(),
+            pins: false,
             found: vec![],
+            going: None,
+            v_down: false,
             hide_people: false,
             typing: HashMap::new(),
             typing_sent: None,
@@ -222,7 +235,19 @@ impl Session {
             }
             ServerMsg::People(people) => {
                 let before = self.voice_room();
+                let with_me = |s: &Self| -> HashSet<u32> {
+                    let room = s.voice_room();
+                    let there = |p: &&Person| room.is_some() && p.voice == room;
+                    s.people.iter().filter(there).map(|p| p.id).collect()
+                };
+                let old = with_me(self);
                 self.people = people;
+                let new = with_me(self);
+                if !new.is_subset(&old) {
+                    self.wants.push(Want::Chime(audio::JOIN));
+                } else if new != old {
+                    self.wants.push(Want::Chime(audio::LEAVE));
+                }
                 // Leaving by ourselves closes the call first, so this was not our doing.
                 if before.is_some() && self.voice_room().is_none() && self.in_call() {
                     (self.call, self.share) = (None, None);
@@ -269,10 +294,11 @@ impl Session {
             ServerMsg::History {
                 place,
                 search,
+                pinned,
                 chats,
                 ..
-            } if !search.is_empty() => {
-                if self.view == View::Chat(place) && self.search == search {
+            } if pinned || !search.is_empty() => {
+                if self.view == View::Chat(place) && self.search == search && self.pins == pinned {
                     self.found = chats;
                 }
             }
@@ -293,6 +319,25 @@ impl Session {
             ServerMsg::Notice(text) => self.notice(text),
             ServerMsg::Welcome { .. } | ServerMsg::Error(_) => {}
         }
+    }
+
+    /// What a message should sound like, unless the user is looking at its conversation.
+    pub fn sound_for(&self, msg: &ServerMsg, focused: bool) -> Option<&'static [f32]> {
+        let ServerMsg::Chat(chat) = msg else {
+            return None;
+        };
+        if chat.author == self.me || focused && self.view == View::Chat(chat.place) {
+            None
+        } else if text::mentions(&chat.text, self.name(self.me)) {
+            Some(audio::MENTION)
+        } else {
+            Some(audio::MESSAGE)
+        }
+    }
+
+    pub fn status(&self) -> String {
+        self.person(self.me)
+            .map_or(String::new(), |p| p.status.clone())
     }
 
     fn room(&self, id: u32) -> Option<&Room> {
@@ -344,6 +389,7 @@ impl Session {
         self.reply = None;
         self.attached = None;
         self.search.clear();
+        self.pins = false;
         self.view = view;
     }
 
@@ -465,6 +511,13 @@ impl Session {
                 }
             }
         }
+        // egui reads only text from the clipboard, and otherwise leaves out that V was pressed.
+        let (v_down, v_up) = ui.input(|i| (i.key_down(egui::Key::V), i.key_released(egui::Key::V)));
+        let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        if v_up && !self.v_down && matches!(self.view, View::Chat(_)) && self.editing.is_none() {
+            self.files.paste();
+        }
+        self.v_down = v_down || pasted || self.v_down && !v_up;
         // The pause keeps a device that fails right away from being reopened in a tight loop.
         if self.in_call()
             && self.call_opened.elapsed() > Duration::from_secs(2)
@@ -524,6 +577,7 @@ impl Session {
         self.full_screen(&ctx);
         self.ask_window(&ctx, env);
         self.zoom_window(&ctx);
+        self.go_window(&ctx, env);
     }
 
     fn sidebar(&mut self, ui: &mut Ui, env: &Env) {
@@ -564,13 +618,23 @@ impl Session {
             panel(ui, 12).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.server_menu(ui, env);
-                let invite = primary(ui, "Invite friends");
-                if ui
-                    .add_sized(vec2(ui.available_width(), 34.0), invite)
-                    .clicked()
-                {
-                    self.wants.push(Want::Invite);
-                }
+                ui.horizontal(|ui| {
+                    let invite = primary(ui, "Invite friends");
+                    let wide = vec2(ui.available_width() - 42.0, 34.0);
+                    if ui.add_sized(wide, invite).clicked() {
+                        self.wants.push(Want::Invite);
+                    }
+                    let key = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+                    let hint = format!(
+                        "Go to a room or person ({})",
+                        ui.ctx().format_shortcut(&key)
+                    );
+                    if icon(ui, "🔍", &hint, None, 34.0).clicked()
+                        || ui.input_mut(|i| i.consume_shortcut(&key))
+                    {
+                        self.going = Some(String::new());
+                    }
+                });
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().show(ui, |ui| self.room_list(ui, env));
             });
@@ -707,12 +771,58 @@ impl Session {
             }
         }
         if let Some(view) = go {
-            self.show(view);
-            if let View::Voice(room) = view
-                && self.voice_room() != Some(room)
-            {
-                self.join_voice(env, room);
+            self.go(env, view);
+        }
+    }
+
+    fn go(&mut self, env: &Env, view: View) {
+        self.show(view);
+        match view {
+            View::Voice(room) if self.voice_room() != Some(room) => self.join_voice(env, room),
+            View::Chat(Place::Dm(peer)) => self.open_dm(peer),
+            _ => {}
+        }
+    }
+
+    /// Finds rooms and people by a part of their name.
+    fn go_window(&mut self, ctx: &egui::Context, env: &Env) {
+        let Some(mut wanted) = self.going.take() else {
+            return;
+        };
+        let mut go = None;
+        let modal = egui::Modal::new("go".into()).show(ctx, |ui| {
+            ui.set_width(340.0);
+            let edit = egui::TextEdit::singleline(&mut wanted)
+                .hint_text("Go to a room or person")
+                .desired_width(f32::INFINITY);
+            let edit = ui.add(edit.margin(Margin::symmetric(12, 10)));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.memory(|m| m.focused().is_none()) {
+                edit.request_focus();
             }
+            let rooms = self.rooms.iter().map(|r| match r.voice {
+                true => ("🔊", &r.name, View::Voice(r.id)),
+                false => ("#", &r.name, View::Chat(Place::Room(r.id))),
+            });
+            let people = self.people.iter().filter(|p| p.id != self.me && !p.banned);
+            let people = people.map(|p| ("•", &p.name, View::Chat(Place::Dm(p.id))));
+            let part = wanted.trim().to_lowercase();
+            let mut found: Vec<_> = rooms
+                .chain(people)
+                .filter(|(_, n, _)| n.to_lowercase().contains(&part))
+                .collect();
+            found.sort_by_key(|(_, name, _)| !name.to_lowercase().starts_with(&part));
+            for (i, (glyph, name, view)) in found.into_iter().take(8).enumerate() {
+                let mark = RichText::new(glyph).color(dim(ui));
+                if row(ui, mark, name, i == 0, None) || i == 0 && enter {
+                    go = Some(view);
+                }
+            }
+        });
+        if let Some(view) = go {
+            self.go(env, view);
+        } else if !modal.should_close() {
+            self.going = Some(wanted);
         }
     }
 
@@ -875,7 +985,8 @@ impl Session {
             Role::Moderator => Some("Moderator"),
             Role::Member => None,
         };
-        let detail = place.as_deref().or(role);
+        let status = Some(p.status.as_str()).filter(|s| !s.is_empty());
+        let detail = place.as_deref().or(status).or(role);
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
         if row.hovered() || row.has_focus() {
@@ -920,6 +1031,9 @@ impl Session {
                         );
                     });
                 });
+                if let Some(status) = status {
+                    ui.label(status);
+                }
                 let wide = vec2(ui.available_width(), 34.0);
                 let message = primary(ui, "Message");
                 if ui.add_sized(wide, message).clicked() {
@@ -1023,16 +1137,17 @@ impl Session {
 
     fn chat_view(&mut self, ui: &mut Ui, env: &Env, place: Place) {
         // An empty entry marks the request as sent; the answer replaces it.
-        let history = |before, search: &str| {
+        let history = |search: &str, pinned| {
             env.net.send(&ClientMsg::History {
                 place,
-                before,
+                before: None,
                 search: search.into(),
+                pinned,
             });
         };
         if let Entry::Vacant(entry) = self.chats.entry(place) {
             entry.insert(vec![]);
-            history(None, "");
+            history("", false);
         }
         if ui.input(|i| i.focused)
             && self.unread.contains_key(&place)
@@ -1055,8 +1170,21 @@ impl Session {
                 .char_limit(100);
             if ui.add(search.margin(Margin::symmetric(10, 7))).changed() {
                 s.found.clear();
+                s.pins = false;
                 if !s.search.trim().is_empty() {
-                    history(None, &s.search);
+                    history(&s.search, false);
+                }
+            }
+            let (color, label) = match s.pins {
+                true => (Some(accent(ui)), "Show all messages"),
+                false => (None, "Pinned messages"),
+            };
+            if icon(ui, "📌", label, color, 32.0).clicked() {
+                s.found.clear();
+                s.search.clear();
+                s.pins = !s.pins;
+                if s.pins {
+                    history("", true);
                 }
             }
         });
@@ -1071,7 +1199,7 @@ impl Session {
             .show(ui, |ui| {
                 panel(ui, 10).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    let searching = !self.search.trim().is_empty();
+                    let searching = self.searching();
                     let area = egui::ScrollArea::vertical()
                         .id_salt((place, searching))
                         .stick_to_bottom(true)
@@ -1092,6 +1220,7 @@ impl Session {
                 *self.draft() = text.unwrap_or_default();
             }
             Some(Action::Delete(id)) => env.net.send(&ClientMsg::Delete { id }),
+            Some(Action::Pin(id)) => env.net.send(&ClientMsg::Pin { id }),
             Some(Action::React(id, reaction)) => env.net.send(&ClientMsg::React { id, reaction }),
             Some(Action::Older) => {
                 let before = self.chats[&place].first().map(|c| c.id);
@@ -1099,6 +1228,7 @@ impl Session {
                     place,
                     before,
                     search: String::new(),
+                    pinned: false,
                 });
                 return;
             }
@@ -1112,6 +1242,11 @@ impl Session {
         ui.ctx().memory_mut(|m| m.request_focus("draft".into()));
     }
 
+    /// The view shows `found`.
+    fn searching(&self) -> bool {
+        self.pins || !self.search.trim().is_empty()
+    }
+
     fn find(&self, place: Place, id: u64) -> Option<&Chat> {
         self.chats
             .get(&place)?
@@ -1122,7 +1257,7 @@ impl Session {
 
     fn messages(&self, ui: &mut Ui, place: Place, action: &mut Option<Action>) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        let searching = !self.search.trim().is_empty();
+        let searching = self.searching();
         let chats = if searching {
             &self.found
         } else {
@@ -1137,7 +1272,9 @@ impl Session {
         }
         let mut last: Option<&Chat> = None;
         let compact = look(ui).compact;
-        for chat in chats {
+        let me = self.name(self.me);
+        let names: Vec<_> = self.people.iter().map(|p| p.name.as_str()).collect();
+        for chat in chats.iter().filter(|c| c.pinned || !self.pins) {
             // Messages sent close together share one heading.
             let follows = chat.reply.is_none()
                 && !searching
@@ -1155,23 +1292,26 @@ impl Session {
                 .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    self.message(ui, chat, follows, action);
+                    self.message(ui, chat, follows, &names, action);
                 });
             let rect = row.response.rect;
-            if ui.rect_contains_pointer(rect) {
-                ui.painter().set(
-                    background,
-                    egui::Shape::rect_filled(
-                        rect,
-                        8,
-                        ui.visuals().extreme_bg_color.gamma_multiply(0.5),
-                    ),
-                );
+            let hovered = ui.rect_contains_pointer(rect);
+            let fill = if text::mentions(&chat.text, me) {
+                accent(ui).gamma_multiply(0.15)
+            } else if hovered {
+                ui.visuals().extreme_bg_color.gamma_multiply(0.5)
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter()
+                .set(background, egui::Shape::rect_filled(rect, 8, fill));
+            if hovered {
                 self.toolbar(ui, rect, chat, action);
             }
         }
         if chats.is_empty() {
             let text = match (searching, self.complete.contains(&place)) {
+                _ if self.pins => "Nothing is pinned here",
                 (true, _) => "Nothing found",
                 (false, true) => "No messages here yet. Say hello",
                 (false, false) => "Loading",
@@ -1180,7 +1320,14 @@ impl Session {
         }
     }
 
-    fn message(&self, ui: &mut Ui, chat: &Chat, follows: bool, action: &mut Option<Action>) {
+    fn message(
+        &self,
+        ui: &mut Ui,
+        chat: &Chat,
+        follows: bool,
+        names: &[&str],
+        action: &mut Option<Action>,
+    ) {
         let picture = if look(ui).compact { 22.0 } else { 38.0 };
         if let Some(reply) = &chat.reply {
             let quote = match &reply.original {
@@ -1216,13 +1363,19 @@ impl Session {
                     });
                 }
                 if !chat.text.is_empty() {
-                    ui.add(egui::Label::new(&chat.text).wrap());
+                    text::show(ui, &chat.text, names);
                 }
                 if let Some(file) = &chat.file {
                     self.file(ui, file, action);
                 }
-                if chat.edited {
-                    ui.label(RichText::new("edited").small().color(dim(ui)));
+                let marks = match (chat.pinned, chat.edited) {
+                    (true, true) => "📌 pinned, edited",
+                    (true, false) => "📌 pinned",
+                    (false, true) => "edited",
+                    (false, false) => "",
+                };
+                if !marks.is_empty() {
+                    ui.label(RichText::new(marks).small().color(dim(ui)));
                 }
                 if chat.reactions.iter().any(|r| !r.is_empty()) {
                     ui.horizontal(|ui| {
@@ -1287,7 +1440,13 @@ impl Session {
         let mine = chat.author == self.me;
         let deletable =
             mine || (self.role() >= Role::Moderator && matches!(chat.place, Place::Room(_)));
-        let count = REACTIONS.len() + 1 + usize::from(mine) + usize::from(deletable);
+        let pinnable = self.role() >= Role::Moderator || matches!(chat.place, Place::Dm(_));
+        let count = REACTIONS.len()
+            + 1
+            + [mine, pinnable, deletable]
+                .map(usize::from)
+                .iter()
+                .sum::<usize>();
         let width = count as f32 * 28.0 + 4.0;
         let top = row.top() + (row.height() - 32.0).min(0.0) / 2.0;
         let rect = Rect::from_min_size(pos2(row.right() - width - 6.0, top), vec2(width, 32.0));
@@ -1305,6 +1464,14 @@ impl Session {
         }
         if mine && icon(&mut ui, "✏", "Edit", None, 26.0).clicked() {
             *action = Some(Action::Edit(chat.id));
+        }
+        let pin = if chat.pinned {
+            "Take the pin off"
+        } else {
+            "Pin"
+        };
+        if pinnable && icon(&mut ui, "📌", pin, None, 26.0).clicked() {
+            *action = Some(Action::Pin(chat.id));
         }
         let red = Some(alert(&ui));
         if deletable && icon(&mut ui, "🗑", "Delete", red, 26.0).clicked() {
@@ -1347,29 +1514,37 @@ impl Session {
                 }
             }
         }
+        let suggesting = self.suggest_names(ui, place);
         let hint = match place {
             Place::Room(id) => format!("Message #{}", self.room_name_of(id)),
             Place::Dm(peer) => format!("Message {}", self.name(peer)),
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             let editing = self.editing.is_some();
             if ui
                 .add_enabled_ui(!editing, |ui| {
-                    icon(ui, "📎", "Attach a file", None, 44.0).clicked()
+                    // The top alignment would move the picture inside the button too.
+                    ui.horizontal(|ui| icon(ui, "📎", "Attach a file", None, 44.0).clicked())
+                        .inner
                 })
                 .inner
             {
                 self.files.pick();
             }
             let draft = self.drafts.entry(place).or_default();
-            let edit = egui::TextEdit::singleline(draft)
+            let new_line = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+            let edit = egui::TextEdit::multiline(draft)
                 .id("draft".into())
                 .hint_text(hint)
-                .char_limit(MAX_TEXT);
-            let edit = ui.add(
-                edit.margin(Margin::symmetric(16, 13))
-                    .desired_width(f32::INFINITY),
-            );
+                .char_limit(MAX_TEXT)
+                .desired_rows(1)
+                .return_key(new_line)
+                // Otherwise Tab would also go to the next button.
+                .lock_focus(suggesting)
+                .margin(Margin::symmetric(16, 13))
+                .desired_width(f32::INFINITY);
+            let area = egui::ScrollArea::vertical().max_height(170.0);
+            let edit = area.show(ui, |ui| ui.add(edit)).inner;
             if edit.changed()
                 && !editing
                 && self
@@ -1379,9 +1554,10 @@ impl Session {
                 self.typing_sent = Some(Instant::now());
                 env.net.send(&ClientMsg::Typing { place });
             }
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let enter =
+                |i: &egui::InputState| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift;
+            if edit.has_focus() && ui.input(enter) {
                 self.submit(env, place);
-                edit.request_focus();
             }
         });
         let typing = |p: &&Person| self.typing.get(&p.id).is_some_and(|(at, _)| *at == place);
@@ -1397,6 +1573,56 @@ impl Session {
             _ => format!("{} are typing", names.join(", ")),
         };
         ui.add(egui::Label::new(RichText::new(text).small().color(dim(ui))).truncate());
+    }
+
+    /// Offers names after an @, and tells if there are any. Tab takes the first.
+    // shortcut: only at the end of the text, look at the cursor if people mention in the middle.
+    fn suggest_names(&mut self, ui: &mut Ui, place: Place) -> bool {
+        let draft = self.drafts.get(&place).map_or("", |d| d);
+        let Some((start, part)) = text::typing_mention(draft) else {
+            return false;
+        };
+        let part = part.to_lowercase();
+        let fits = |p: &&Person| {
+            let name = p.name.to_lowercase();
+            p.id != self.me && !p.banned && name.starts_with(&part) && name != part
+        };
+        let names: Vec<_> = self
+            .people
+            .iter()
+            .filter(fits)
+            .take(5)
+            .map(|p| p.name.clone())
+            .collect();
+        if names.is_empty() {
+            return false;
+        }
+        let focused = ui.memory(|m| m.has_focus("draft".into()));
+        let none = egui::Modifiers::NONE;
+        let tab = focused && ui.input_mut(|i| i.consume_key(none, egui::Key::Tab));
+        let mut chosen = tab.then(|| names[0].clone());
+        ui.horizontal_wrapped(|ui| {
+            for name in &names {
+                if ui.button(format!("@{name}")).clicked() {
+                    chosen = Some(name.clone());
+                }
+            }
+            ui.label(RichText::new("Tab takes the first").small().color(dim(ui)));
+        });
+        let Some(name) = chosen else {
+            return true;
+        };
+        let draft = self.drafts.entry(place).or_default();
+        draft.truncate(start);
+        draft.push_str(&format!("{name} "));
+        let end = egui::text::CCursor::new(draft.chars().count());
+        let mut state = egui::TextEdit::load_state(ui.ctx(), "draft".into()).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), "draft".into());
+        ui.memory_mut(|m| m.request_focus("draft".into()));
+        true
     }
 
     fn submit(&mut self, env: &Env, place: Place) {

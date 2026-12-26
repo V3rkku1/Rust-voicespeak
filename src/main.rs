@@ -10,6 +10,7 @@ mod net;
 mod screen;
 mod session;
 mod settings;
+mod text;
 mod theme;
 mod update;
 #[cfg(target_os = "linux")]
@@ -323,7 +324,11 @@ impl App {
                     {
                         known.title = server.name.clone();
                     }
+                    let sound = s.sound_for(&msg, ctx.input(|i| i.focused));
                     s.receive(msg);
+                    if let Some(notes) = sound {
+                        self.chime(notes);
+                    }
                 }
                 (Event::ShareFailed(text), Some(s), Some(net)) => {
                     s.stop_share(net);
@@ -360,9 +365,11 @@ impl App {
             Want::Settings => {
                 self.settings = Some(settings::Window::new(
                     &self.saved.name,
+                    self.session.as_ref().map_or(String::new(), Session::status),
                     self.saved.settings.screen,
                 ))
             }
+            Want::Chime(notes) => self.chime(notes),
             Want::Invite => self.inviting = true,
             Want::Quality(quality) => {
                 self.saved.settings.screen = quality;
@@ -370,6 +377,13 @@ impl App {
             }
             Want::StopHosting => self.stop_hosting(),
             Want::LogOut => self.log_out(),
+        }
+    }
+
+    fn chime(&self, notes: &'static [f32]) {
+        let s = &self.saved.settings;
+        if s.sounds {
+            audio::chime(notes, s.speakers.clone(), s.volume);
         }
     }
 
@@ -533,6 +547,9 @@ impl App {
                 known.name = name.clone();
             }
             net.send(&ClientMsg::Rename { name });
+        }
+        if let Some(text) = outcome.status {
+            net.send(&ClientMsg::SetStatus { text });
         }
         match outcome.picture {
             Some(true) => session.files.pick_avatar(),

@@ -29,6 +29,7 @@ pub struct User {
     pub role: Role,
     pub banned: bool,
     pub avatar: Option<String>,
+    pub status: String,
 }
 
 /// One stored message. `peer` is set for direct messages, `room` for the others.
@@ -91,6 +92,7 @@ fn user(row: &Row) -> rusqlite::Result<User> {
         role,
         banned: row.get(3)?,
         avatar: row.get(4)?,
+        status: row.get(5)?,
     })
 }
 
@@ -130,6 +132,12 @@ CREATE TABLE logins(token TEXT PRIMARY KEY, user INTEGER NOT NULL REFERENCES use
 PRAGMA user_version = 2;
 ";
 
+const VERSION_3: &str = "
+ALTER TABLE users ADD status TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD pinned INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
+";
+
 /// Tokens are random, so unlike passwords they need no slow hash.
 fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token))
@@ -150,9 +158,10 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
         match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
-            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} {VERSION_2} COMMIT;"))?,
-            1 => db.execute_batch(&format!("BEGIN; {VERSION_2} COMMIT;"))?,
-            2 => {}
+            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} {VERSION_2} {VERSION_3} COMMIT;"))?,
+            1 => db.execute_batch(&format!("BEGIN; {VERSION_2} {VERSION_3} COMMIT;"))?,
+            2 => db.execute_batch(&format!("BEGIN; {VERSION_3} COMMIT;"))?,
+            3 => {}
             newer => {
                 return Err(
                     format!("the database is version {newer}, made by a newer server").into(),
@@ -228,10 +237,16 @@ impl Store {
         self.sweep_files()
     }
 
+    pub fn set_status(&self, user: u32, status: &str) -> Result<()> {
+        let sql = "UPDATE users SET status = ? WHERE id = ?";
+        self.db.execute(sql, params![status, user])?;
+        Ok(())
+    }
+
     pub fn users(&self) -> Result<Vec<User>> {
-        let mut query = self
-            .db
-            .prepare_cached("SELECT id, name, role, banned, avatar FROM users ORDER BY key")?;
+        let mut query = self.db.prepare_cached(
+            "SELECT id, name, role, banned, avatar, status FROM users ORDER BY key",
+        )?;
         Ok(query
             .query_map([], user)?
             .collect::<rusqlite::Result<_>>()?)
@@ -241,7 +256,7 @@ impl Store {
         let found = self
             .db
             .query_row(
-                "SELECT id, name, role, banned, avatar FROM users WHERE id = ?",
+                "SELECT id, name, role, banned, avatar, status FROM users WHERE id = ?",
                 [id],
                 user,
             )
@@ -251,10 +266,11 @@ impl Store {
 
     /// The account and its password hash.
     pub fn find_user(&self, name: &str) -> Result<Option<(User, String)>> {
-        let sql = "SELECT id, name, role, banned, avatar, password FROM users WHERE key = ?";
+        let sql =
+            "SELECT id, name, role, banned, avatar, status, password FROM users WHERE key = ?";
         Ok(self
             .db
-            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(5)?)))
+            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(6)?)))
             .optional()?)
     }
 
@@ -430,6 +446,12 @@ impl Store {
         self.sweep_files()
     }
 
+    pub fn pin(&self, id: u64) -> Result<()> {
+        let sql = "UPDATE messages SET pinned = NOT pinned WHERE id = ?";
+        self.db.execute(sql, [id])?;
+        Ok(())
+    }
+
     pub fn react(&self, id: u64, reaction: usize, user: u32) -> Result<()> {
         let key = params![id, reaction, user];
         if self.db.execute(
@@ -445,13 +467,14 @@ impl Store {
         Ok(())
     }
 
-    /// The newest messages before `before` that contain `search`, oldest first.
+    /// The newest messages before `before` that contain `search`, or the pinned ones of them, oldest first.
     pub fn history(
         &self,
         viewer: u32,
         place: Place,
         before: Option<u64>,
         search: &str,
+        pinned: bool,
     ) -> Result<Vec<Chat>> {
         let (condition, other) = match place {
             Place::Room(room) => ("m.room = ?1 AND ?2 = ?2", room),
@@ -461,12 +484,12 @@ impl Store {
             ),
         };
         // SQLite's lower() knows only ASCII, so searching for other letters is case-sensitive.
-        let filter = "AND m.id < ?3 AND (?4 = '' OR instr(lower(m.text), lower(?4)) > 0) ORDER BY m.id DESC LIMIT ?5";
+        let filter = "AND m.id < ?3 AND (?4 = '' OR instr(lower(m.text), lower(?4)) > 0) AND m.pinned >= ?6 ORDER BY m.id DESC LIMIT ?5";
         let before = before.map_or(i64::MAX, |b| b as i64);
         let mut chats = self.chats(
             viewer,
             &format!("{condition} {filter}"),
-            params![other, viewer, before, search, PAGE],
+            params![other, viewer, before, search, PAGE, pinned],
         )?;
         chats.reverse();
         Ok(chats)
@@ -486,7 +509,7 @@ impl Store {
     ) -> Result<Vec<Chat>> {
         let mut query = self.db.prepare_cached(&format!(
             "SELECT m.id, m.room, m.author, m.peer, m.text, m.time, m.edited, m.reply, o.author, substr(o.text, 1, 100),
-                f.id, f.name, f.size
+                f.id, f.name, f.size, m.pinned
             FROM messages m LEFT JOIN messages o ON o.id = m.reply LEFT JOIN files f ON f.message = m.id
             WHERE {condition}"
         ))?;
@@ -517,6 +540,7 @@ impl Store {
                 text: r.get(4)?,
                 time: r.get(5)?,
                 edited: r.get(6)?,
+                pinned: r.get(13)?,
                 reply: r.get::<_, Option<u64>>(7)?.map(|_| Reply { original }),
                 file: file
                     .map(|id| {

@@ -4,7 +4,7 @@ use crate::{
     net::{Event, Out, send},
 };
 use eframe::egui::{ColorImage, Context, TextureHandle};
-use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbaImage, imageops::FilterType};
 use reqwest::blocking::{Client, RequestBuilder};
 use std::{
     collections::HashMap,
@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use voicespeak::*;
 
@@ -62,6 +62,11 @@ fn wait<T>(dialog: impl Future<Output = T>) -> Option<T> {
     Some(runtime.block_on(dialog))
 }
 
+/// Where pictures from the clipboard wait until they are sent.
+fn pasted() -> PathBuf {
+    std::env::temp_dir().join("voicespeak-pasted")
+}
+
 impl Files {
     /// `url` is the one of the server's `address` that answered.
     pub fn new(
@@ -108,6 +113,32 @@ impl Files {
         self.ask(dialog, Event::PickedAvatar);
     }
 
+    /// Takes a picture from the clipboard, if there is one. It arrives as `Event::Picked`.
+    pub fn paste(&self) {
+        let files = self.clone();
+        thread::spawn(move || {
+            let Ok(picture) = arboard::Clipboard::new().and_then(|mut c| c.get_image()) else {
+                return;
+            };
+            let size = (picture.width as u32, picture.height as u32);
+            let Some(image) = RgbaImage::from_raw(size.0, size.1, picture.bytes.into_owned())
+            else {
+                return;
+            };
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let path = pasted().join(format!("picture {}.png", time.as_millis()));
+            let saved = fs::create_dir_all(pasted()).map_err(|e| e.to_string());
+            files.report(
+                match saved.and_then(|()| image.save(&path).map_err(|e| e.to_string())) {
+                    Ok(()) => Event::Picked(path),
+                    Err(e) => Event::Notice(format!("The picture was not pasted: {e}")),
+                },
+            );
+        });
+    }
+
     fn ask(&self, dialog: rfd::AsyncFileDialog, answer: fn(PathBuf) -> Event) {
         let (files, dialog) = (self.clone(), dialog.pick_file());
         thread::spawn(move || {
@@ -152,7 +183,11 @@ impl Files {
             return Err(format!("files can have up to {} MB", MAX_FILE / 1024 / 1024).into());
         }
         let name = path.file_name().ok_or("not a file")?.to_string_lossy();
-        Ok(self.upload(fs::read(path)?, &name)?)
+        let id = self.upload(fs::read(path)?, &name)?;
+        if path.starts_with(pasted()) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(id)
     }
 
     fn upload(&self, data: Vec<u8>, name: &str) -> reqwest::Result<String> {

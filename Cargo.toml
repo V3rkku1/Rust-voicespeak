@@ -21,18 +21,19 @@ required-features = ["server"]
 default = ["app", "server"]
 # The app contains the server too, for hosting with one click.
 app = [
-    "server", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
+    "server", "dep:arboard", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
     "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
     "dep:tokio-tungstenite", "dep:libc", "dep:xcap", "dep:xcb",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
 [dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"], optional = true }
 argon2 = { version = "0.5", features = ["std"], optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"], optional = true }
 cpal = { version = "0.18", optional = true }
-eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"], optional = true }
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "links", "persistence", "wayland", "x11"], optional = true }
 futures-util = "0.3"
 global-hotkey = { version = "0.7", optional = true }
 igd-next = { version = "0.16", optional = true }

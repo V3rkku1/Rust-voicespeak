@@ -139,6 +139,7 @@ pub struct Mixer {
     speakers: Mutex<HashMap<u32, Speaker>>,
     /// Personal volume of people the user has adjusted.
     volumes: Mutex<HashMap<u32, f32>>,
+    chime: Mutex<VecDeque<f32>>,
 }
 
 fn loudness(samples: &[f32]) -> f32 {
@@ -234,6 +235,10 @@ impl Mixer {
             }
             s.least = s.least.min(s.buffer.len());
         }
+        let mut chime = self.chime.lock().unwrap();
+        for (o, sample) in out.iter_mut().zip(std::iter::from_fn(|| chime.pop_front())) {
+            *o += sample;
+        }
     }
 }
 
@@ -314,6 +319,46 @@ fn name(device: &cpal::Device) -> Option<String> {
 }
 
 /// Opens the named microphone, or the default one when it is unset or unplugged. Without `out` it only measures.
+/// Sounds, as the pitches of their notes.
+pub const MESSAGE: &[f32] = &[660.0, 880.0];
+pub const MENTION: &[f32] = &[880.0, 1175.0, 880.0, 1175.0];
+pub const JOIN: &[f32] = &[523.0, 784.0];
+pub const LEAVE: &[f32] = &[784.0, 523.0];
+
+const NOTE: usize = RATE / 10;
+
+/// Plays a sound, unless one is playing.
+pub fn chime(notes: &'static [f32], speakers: Option<String>, volume: f32) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return;
+    }
+    let note = |pitch: &f32| {
+        let step = pitch * std::f32::consts::TAU / RATE as f32;
+        (0..NOTE).map(move |i| {
+            let fade = (i as f32 / 100.0).min(1.0) * (1.0 - i as f32 / NOTE as f32);
+            (i as f32 * step).sin() * fade * 0.15
+        })
+    };
+    let mixer = Mixer::default();
+    // Some devices swallow the first moment.
+    let pause = std::iter::repeat_n(0.0, NOTE / 2);
+    mixer
+        .chime
+        .lock()
+        .unwrap()
+        .extend(pause.chain(notes.iter().flat_map(note)));
+    std::thread::spawn(move || {
+        let controls = Controls::default();
+        controls.set_levels(1.0, volume);
+        // A sound that cannot be played is nothing to bother anyone with.
+        if let Ok(_speakers) = open_speakers(&speakers, Arc::new(mixer), Arc::new(controls)) {
+            std::thread::sleep(Duration::from_millis(100 * notes.len() as u64 + 400));
+        }
+        BUSY.store(false, Relaxed);
+    });
+}
+
 pub fn open_mic(
     chosen: &Option<String>,
     out: Option<Out>,

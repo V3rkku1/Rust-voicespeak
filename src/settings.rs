@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
-use voicespeak::{MAX_NAME, MIN_PASSWORD};
+use voicespeak::{MAX_NAME, MAX_STATUS, MIN_PASSWORD};
 
 /// Keys that both egui and the system-wide hotkey library know, and that nobody types text with.
 const TALK_KEYS: [&str; 15] = [
@@ -36,6 +36,7 @@ pub struct Settings {
     pub voice: u32,
     pub screen: Quality,
     pub flash: bool,
+    pub sounds: bool,
     pub update: bool,
 }
 
@@ -53,6 +54,7 @@ impl Default for Settings {
             voice: VOICES[1].0,
             screen: Quality::default(),
             flash: true,
+            sounds: true,
             update: true,
         }
     }
@@ -80,6 +82,7 @@ enum Tab {
 pub struct Window {
     tab: Tab,
     name: String,
+    status: String,
     /// The screen quality that running shares already use.
     pub screen: Quality,
     passwords: [String; 2],
@@ -92,6 +95,7 @@ pub struct Window {
 pub struct Outcome {
     pub close: bool,
     pub rename: Option<String>,
+    pub status: Option<String>,
     /// Choose a profile picture, or remove it.
     pub picture: Option<bool>,
     /// The old password and the new one.
@@ -100,10 +104,11 @@ pub struct Outcome {
 }
 
 impl Window {
-    pub fn new(name: &str, screen: Quality) -> Self {
+    pub fn new(name: &str, status: String, screen: Quality) -> Self {
         Self {
             tab: Tab::Profile,
             name: name.into(),
+            status,
             screen,
             passwords: Default::default(),
             devices: audio::devices(),
@@ -186,6 +191,18 @@ impl Window {
             }
         });
         ui.add_space(8.0);
+        heading(ui, "Your status, for everyone to see");
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(&mut self.status)
+                .char_limit(MAX_STATUS)
+                .hint_text("What are you up to?")
+                .desired_width(220.0);
+            ui.add(edit.margin(Margin::symmetric(12, 8)));
+            if ui.add(primary(ui, "Set")).clicked() {
+                outcome.status = Some(self.status.clone());
+            }
+        });
+        ui.add_space(8.0);
         heading(ui, "Change password");
         ui.horizontal(|ui| {
             for (value, hint) in self.passwords.iter_mut().zip(["Current", "New"]) {
@@ -208,6 +225,10 @@ impl Window {
         ui.add_space(8.0);
         heading(ui, "This app");
         ui.checkbox(&mut s.flash, "Flash the taskbar when a message arrives");
+        ui.checkbox(
+            &mut s.sounds,
+            "Play sounds for messages and for people joining a call",
+        );
         ui.checkbox(&mut s.update, "Install updates automatically");
         ui.add_space(8.0);
         outcome.log_out = ui

@@ -12,6 +12,7 @@ pub const VIDEO_KEY: u8 = 2;
 
 pub const MAX_TEXT: usize = 2000;
 pub const MAX_NAME: usize = 32;
+pub const MAX_STATUS: usize = 60;
 pub const MIN_PASSWORD: usize = 8;
 pub const MAX_FILE: usize = 10 * 1024 * 1024;
 /// What people can react with. Messages refer to these by position.
@@ -68,6 +69,10 @@ pub enum ClientMsg {
     SetAvatar {
         file: Option<String>,
     },
+    /// A few words shown under the name, or nothing.
+    SetStatus {
+        text: String,
+    },
     RenameServer {
         name: String,
     },
@@ -87,6 +92,10 @@ pub enum ClientMsg {
     Delete {
         id: u64,
     },
+    /// Pins the message to its conversation, or takes it off.
+    Pin {
+        id: u64,
+    },
     /// Adds the reaction, or takes it back.
     React {
         id: u64,
@@ -99,11 +108,13 @@ pub enum ClientMsg {
         place: Place,
         id: u64,
     },
-    /// Asks for messages older than `before` that contain `search`.
+    /// Asks for messages older than `before` that contain `search`, or only for pinned ones among them.
     History {
         place: Place,
         before: Option<u64>,
         search: String,
+        #[serde(default)]
+        pinned: bool,
     },
     CreateRoom {
         name: String,
@@ -161,11 +172,13 @@ pub enum ServerMsg {
         id: u32,
         place: Place,
     },
-    /// Oldest first. Answers `ClientMsg::History` with the same place, start and search.
+    /// Oldest first. Answers `ClientMsg::History` and repeats what was asked.
     History {
         place: Place,
         before: Option<u64>,
         search: String,
+        #[serde(default)]
+        pinned: bool,
         chats: Vec<Chat>,
     },
     /// Something was refused, or worked, and the user should know.
@@ -197,6 +210,8 @@ pub struct Chat {
     /// Milliseconds since the Unix epoch.
     pub time: u64,
     pub edited: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub reply: Option<Reply>,
     pub file: Option<FileInfo>,
     /// Who reacted, in the order of `REACTIONS`.
@@ -223,6 +238,8 @@ pub struct Person {
     pub role: Role,
     /// File id of the profile picture.
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub status: String,
     pub online: bool,
     pub banned: bool,
     pub voice: Option<u32>,

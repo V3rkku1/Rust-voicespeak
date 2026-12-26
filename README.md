@@ -5,12 +5,20 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 - **Hosting inside the app**, free, encrypted, without setting anything up on most routers
 - Accounts, invite links, profile pictures and a list of all your servers
 - Text rooms and direct messages with replies, reactions, editing, deleting, search, unread counts and typing notices
-- File sharing up to 10 MB, with previews of pictures
+- Mentions with @, clickable links, **bold**, *italic*, `code` and code blocks, pinned messages, and a status for everyone
+- Sounds for messages, mentions and people joining or leaving a call
+- File sharing up to 10 MB, with previews of pictures. Ctrl+V sends a picture from the clipboard
 - Voice rooms with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
 - Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
 - An owner and moderators, who create, rename and delete rooms, delete messages and ban people
 - Five themes, any accent color, columns or floating cards, compact messages, corners and size
 - Updates itself from this repository's releases
+
+| Key | |
+| --- | --- |
+| Ctrl+K | Go to a room or person |
+| Shift+Enter | New line |
+| Tab after @ and some letters | Take the first name |
 
 ## Host for your friends
 
@@ -130,7 +138,7 @@ or VideoToolbox, whichever works first, and goes back to the processor if none d
 ## Releases and updates
 
 1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.5.0 is ready.
-2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.5.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.5.0&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A-%20%5BWindows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-windows-x86_64.exe%29%0A-%20%5BmacOS%20with%20Apple%20silicon%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-macos-aarch64%29%0A-%20%5BLinux%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-linux-x86_64%29%0A%0AThe%20files%20appear%20about%2015%20minutes%20after%20this%20release%20is%20published.%0A%0A%23%23%20First%20start%0A%0A-%20%2A%2AWindows%2A%2A%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A-%20%2A%2AmacOS%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-macos-aarch64%20%26%26%20xattr%20-d%20com.apple.quarantine%20voicespeak-macos-aarch64%60%0A-%20%2A%2ALinux%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-linux-x86_64%60%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20Host%20a%20server%20from%20inside%20the%20app%2C%20and%20invite%20friends%20with%20a%20link%0A-%20Screen%20share%20up%20to%204K%20at%2060%20frames%20per%20second%20and%20more%2C%20encoded%20by%20NVIDIA%2C%20AMD%2C%20Intel%20and%20Apple%20graphics%20cards%0A-%20Clear%20voice%20with%20low%20delay%20and%20noise%20suppression%0A-%20Profile%20pictures%2C%20themes%20and%20accent%20colors%0A-%20Direct%20messages%2C%20files%2C%20roles%20and%20saved%20history%0A)**. For a later version change the tag, the title and the list of news.
+2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.5.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.5.0&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A-%20%5BWindows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-windows-x86_64.exe%29%0A-%20%5BmacOS%20with%20Apple%20silicon%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-macos-aarch64%29%0A-%20%5BLinux%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Flatest%2Fdownload%2Fvoicespeak-linux-x86_64%29%0A%0AThe%20files%20appear%20about%2015%20minutes%20after%20this%20release%20is%20published.%0A%0A%23%23%20First%20start%0A%0A-%20%2A%2AWindows%2A%2A%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A-%20%2A%2AmacOS%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-macos-aarch64%20%26%26%20xattr%20-d%20com.apple.quarantine%20voicespeak-macos-aarch64%60%0A-%20%2A%2ALinux%2A%2A%3A%20%60chmod%20%2Bx%20voicespeak-linux-x86_64%60%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20Host%20a%20server%20from%20inside%20the%20app%2C%20and%20invite%20friends%20with%20a%20link%0A-%20Screen%20share%20up%20to%204K%20at%2060%20frames%20per%20second%20and%20more%2C%20encoded%20by%20NVIDIA%2C%20AMD%2C%20Intel%20and%20Apple%20graphics%20cards%0A-%20Clear%20voice%20with%20low%20delay%20and%20noise%20suppression%0A-%20Profile%20pictures%2C%20themes%20and%20accent%20colors%0A-%20Mentions%2C%20links%2C%20formatting%2C%20pinned%20messages%2C%20statuses%2C%20sounds%20and%20pasted%20pictures%0A-%20Direct%20messages%2C%20files%2C%20roles%20and%20saved%20history%0A)**. For a later version change the tag, the title and the list of news.
 3. Press **Publish release**. That builds the app for Windows, Linux and macOS and adds the files after about 15
    minutes.
 

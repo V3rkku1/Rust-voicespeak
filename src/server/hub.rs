@@ -101,6 +101,7 @@ impl Hub {
                 role: u.role,
                 banned: u.banned,
                 avatar: u.avatar,
+                status: u.status,
                 online: c.is_some(),
                 voice: c.and_then(|c| c.voice),
                 sharing: c.is_some_and(|c| c.sharing),
@@ -221,6 +222,14 @@ impl Hub {
                 self.store.set_avatar(me, file.as_deref())?;
                 self.broadcast_people()?;
             }
+            ClientMsg::SetStatus { text } => {
+                let text = text.trim();
+                if text.chars().count() > MAX_STATUS || text.contains(char::is_control) {
+                    return Err(format!("A status has up to {MAX_STATUS} characters").into());
+                }
+                self.store.set_status(me, text)?;
+                self.broadcast_people()?;
+            }
             ClientMsg::RenameServer { name } => {
                 self.need(me, Role::Owner)?;
                 self.server.name = clean_name(&name)?;
@@ -274,6 +283,15 @@ impl Hub {
                 };
                 self.send(&ServerMsg::Deleted(id), involved);
             }
+            ClientMsg::Pin { id } => {
+                let stored = self.store.message(id)?;
+                stored.place(me).ok_or("That message is gone")?;
+                if stored.room.is_some() {
+                    self.need(me, Role::Moderator)?;
+                }
+                self.store.pin(id)?;
+                self.deliver(id, ServerMsg::Update)?;
+            }
             ClientMsg::React { id, reaction } => {
                 self.store
                     .message(id)?
@@ -303,14 +321,18 @@ impl Hub {
                 place,
                 before,
                 search,
+                pinned,
             } => {
                 self.check_place(me, place)?;
-                let chats = self.store.history(me, place, before, search.trim())?;
+                let chats = self
+                    .store
+                    .history(me, place, before, search.trim(), pinned)?;
                 self.send(
                     &ServerMsg::History {
                         place,
                         before,
                         search,
+                        pinned,
                         chats,
                     },
                     |c| c == me,
@@ -505,7 +527,7 @@ mod tests {
     }
     fn texts(hub: &Hub, me: u32, place: Place, search: &str) -> Vec<String> {
         hub.store
-            .history(me, place, None, search)
+            .history(me, place, None, search, false)
             .unwrap()
             .into_iter()
             .map(|c| c.text)
@@ -531,7 +553,7 @@ mod tests {
         let invite = t.hub.server.invite.clone();
         t.hub = Hub::new(Store::open(&t.dir).unwrap(), None).unwrap();
         assert_eq!(t.hub.server.invite, invite);
-        let page = t.hub.store.history(ann, LOBBY, None, "").unwrap();
+        let page = t.hub.store.history(ann, LOBBY, None, "", false).unwrap();
         assert_eq!(
             (page.len(), page[0].text.as_str(), page[49].text.as_str()),
             (PAGE, "Line 10", "Line 59")
@@ -539,7 +561,7 @@ mod tests {
         let older = t
             .hub
             .store
-            .history(ann, LOBBY, Some(page[0].id), "")
+            .history(ann, LOBBY, Some(page[0].id), "", false)
             .unwrap();
         assert_eq!((older.len(), older[9].text.as_str()), (10, "Line 9"));
         assert_eq!(texts(&t.hub, ann, LOBBY, "line 5").len(), 11);
@@ -577,6 +599,8 @@ mod tests {
         );
 
         t.hub.handle("eve", ClientMsg::React { id: 1, reaction: 0 });
+        assert!(refused(&mut erx));
+        t.hub.handle("eve", ClientMsg::Pin { id: 1 });
         assert!(refused(&mut erx));
         t.hub.handle("eve", ClientMsg::Delete { id: 1 });
         assert!(refused(&mut erx));
@@ -648,6 +672,7 @@ mod tests {
         drain(&mut arx);
 
         let forbidden = [
+            ClientMsg::Pin { id: 1 },
             ClientMsg::Delete { id: 1 },
             ClientMsg::Edit {
                 id: 1,
@@ -702,6 +727,24 @@ mod tests {
             },
         );
         assert!(refused(&mut arx));
+
+        t.say("ann", LOBBY, "not pinned");
+        let pinned = |t: &Test| {
+            let found = t.hub.store.history(ann, LOBBY, None, "", true).unwrap();
+            found.iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        t.hub.handle("ann", ClientMsg::Pin { id: 1 });
+        assert_eq!(pinned(&t), [1]);
+        t.hub.handle("ann", ClientMsg::Pin { id: 1 });
+        assert!(pinned(&t).is_empty());
+        t.hub.handle("ann", ClientMsg::Delete { id: 2 });
+        let status = |text: String| ClientMsg::SetStatus { text };
+        t.hub.handle("ann", status(" at work ".into()));
+        drain(&mut arx);
+        t.hub.handle("ann", status("x".repeat(MAX_STATUS + 1)));
+        assert!(refused(&mut arx));
+        assert_eq!(t.hub.store.user(ann).unwrap().status, "at work");
+
         t.hub.handle("ann", ClientMsg::Delete { id: 1 });
         assert!(texts(&t.hub, ann, LOBBY, "").is_empty());
 
@@ -716,7 +759,7 @@ mod tests {
         t.say("bob", Place::Room(plans), "in plans");
         t.hub.handle("ann", ClientMsg::DeleteRoom { id: plans });
         assert!(
-            t.hub.store.message(2).is_err(),
+            t.hub.store.message(3).is_err(),
             "messages go with their room"
         );
         for id in 1..=3 {
@@ -782,7 +825,7 @@ mod tests {
                 && t.hub.store.file_for(eve, "../voicespeak.db").is_err()
         );
 
-        let id = t.hub.store.history(ann, LOBBY, None, "").unwrap()[0].id;
+        let id = t.hub.store.history(ann, LOBBY, None, "", false).unwrap()[0].id;
         t.hub.handle("ann", ClientMsg::Delete { id });
         assert!(!t.hub.store.path_of("f2").exists() && t.hub.store.path_of("f1").exists());
     }
