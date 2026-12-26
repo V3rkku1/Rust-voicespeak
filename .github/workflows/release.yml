@@ -1,0 +1,61 @@
+# Pushing a tag like v0.5.0 builds the app for every system and publishes it. Installed apps then update themselves.
+# Started by hand, it only checks that everything builds.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The app looks for these names, see src/update.rs.
+        include:
+          - { os: ubuntu-24.04, built: voicespeak, name: voicespeak-linux-x86_64 }
+          - { os: windows-latest, built: voicespeak.exe, name: voicespeak-windows-x86_64.exe }
+          - { os: macos-latest, built: voicespeak, name: voicespeak-macos-aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Otherwise every installed app would download the same release again and again.
+      - name: Compare the tag with the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install -y clang pkg-config libasound2-dev libpipewire-0.3-dev
+          libwayland-dev libegl-dev libgbm-dev libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev
+          libxkbcommon-x11-0 libdbus-1-dev
+      - name: Build without needing the Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --bin voicespeak
+      - shell: bash
+        run: mv "target/release/${{ matrix.built }}" "${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" voicespeak-* --generate-notes --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}

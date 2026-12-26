@@ -1,23 +1,43 @@
 # Voicespeak
 
-Self-hosted group chat as a native desktop app in Rust.
+Group chat as a native desktop app in Rust. One of you hosts it with a click, the others join with a link.
 
-- Accounts, with an invite code to create one
+- **Hosting inside the app**, free, encrypted, without setting anything up on most routers
+- Accounts, invite links, profile pictures and a list of all your servers
 - Text rooms and direct messages with replies, reactions, editing, deleting, search, unread counts and typing notices
 - File sharing up to 10 MB, with previews of pictures
-- Voice rooms with mute, deafen, push-to-talk, noise suppression and a volume for each person
-- Screen share, several at once
+- Voice rooms with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
+- Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
 - An owner and moderators, who create, rename and delete rooms, delete messages and ban people
-- Settings for audio devices, volumes, screen quality, theme, accent and size, kept between runs
+- Five themes, any accent color, columns or floating cards, compact messages, corners and size
+- Updates itself from this repository's releases
 
-## Try it on one computer
+## Host for your friends
 
-Start the server, then the app, each in its own terminal:
+1. Open Voicespeak, choose **Host**, pick a name and password, and press **Start hosting**.
+2. Press **Invite friends**, copy the link and send it.
+3. They choose **Join** and paste the link.
 
-    cargo run --release --bin voicespeak-server
+**Stop hosting** is in the same window and in the menu under the server's name. Closing the app stops it too. Accounts,
+messages and files are kept, and the server starts again together with the app.
+
+The app asks your router to open port 47800 (UPnP), and the link then works from anywhere. The invite window tells if
+that failed, for example because UPnP is off or because your internet provider shares one address between customers.
+Then you can:
+
+- press **Open to the internet with a free tunnel**. It downloads Cloudflare's `cloudflared` and goes through their
+  network. No account is needed, but the link changes every time you start hosting, and Cloudflare could read the
+  traffic; or
+- forward TCP port 47800 to your computer in the router's settings, and replace the address in the link with your
+  public one; or
+- let the friend with the better router host.
+
+**Good to know:** a direct link contains your IP address, so send it only to people you trust. Your computer has to be
+on and Voicespeak running for anyone to talk. If your address changes, send a new link; accounts stay.
+
+## Build it
+
     cargo run --release --bin voicespeak
-
-Choose "Create account" in the app. **The first account becomes the owner.**
 
 The first build takes several minutes. The app compiles the Opus and H.264 codecs, so it needs a C/C++ compiler and
 CMake. On Debian or Ubuntu:
@@ -30,7 +50,8 @@ The server alone needs only a C compiler: `cargo build --release --no-default-fe
 
 ## How hosting works
 
-One computer runs the server. Everyone's app connects to it, and nobody connects to anyone else directly:
+One computer runs the server, inside somebody's app or on its own. Everyone's app
+connects to it, and nobody connects to anyone else directly:
 
     app ──┐                      ┌── accounts, rooms, messages (one database file)
     app ──┼── HTTPS ── server ───┤
@@ -39,9 +60,10 @@ One computer runs the server. Everyone's app connects to it, and nobody connects
 The server passes on every message, voice and screen, and keeps the messages and files. It has to be running for anyone
 to talk. Only the server needs an open port. Friends need the app, the server's address and the invite code.
 
-### Over the internet
+### On a server that is always on
 
-You need a server that is always on, such as a small rented one with Docker, and a domain name.
+Without anyone's computer running, you need a small rented server with Docker, and a domain name. The smallest one
+does: the server uses about 10 MB of memory and hardly any processor time.
 
 1. Point the domain, for example `chat.example.com`, at the server's IP address (a DNS "A" record).
 2. Open ports 80 and 443 in the server's firewall.
@@ -51,9 +73,9 @@ You need a server that is always on, such as a small rented one with Docker, and
        INVITE=a-long-code-that-nobody-guesses
 
 4. Run `docker compose up -d --build`. Caddy gets an HTTPS certificate by itself.
-5. In the app, enter `wss://chat.example.com` as the server and create your account at once, because the first one
-   becomes the owner.
-6. Give friends the app, the address and the invite code. Without the code nobody can create an account.
+5. In the app, choose Join, enter `wss://chat.example.com/` followed by your invite code, and create your account at
+   once, because the first one becomes the owner.
+6. Press **Invite friends** and send the link. Without the code nobody can create an account.
 
 At home the same works if your router forwards ports 80 and 443 to the computer. A private network such as Tailscale or
 WireGuard avoids the domain and the open ports: use the next section with the address the private network gives you.
@@ -62,7 +84,7 @@ WireGuard avoids the domain and the open ports: use the next section with the ad
 
     ADDR=0.0.0.0:3000 INVITE=some-code cargo run --release --bin voicespeak-server
 
-Others enter `192.168.1.20:3000`, with the address of your computer. This connection is **not encrypted**: passwords
+Others join with `192.168.1.20:3000/some-code`, with the address of your computer. This connection is **not encrypted**: passwords
 can be read on the way, so do not open this port to the internet.
 
 ### Looking after it
@@ -76,22 +98,51 @@ can be read on the way, so do not open this port to the internet.
 
 `docker compose down -v` deletes all messages, files and accounts. Without `-v` they stay.
 
-Text and voice need little: about 60 kbit/s for each listener of each person talking. Each shared screen takes about
-3 Mbit/s of the server's upload **per viewer**, so 5 people watching one screen need about 15 Mbit/s.
+### What it costs in bandwidth
+
+Everything passes through the server, so its **upload** is what matters:
+
+| | From the server, for each listener or viewer |
+| --- | --- |
+| Someone talking | about 30, 55 or 105 kbit/s with the Light, Clear or Studio voice. Silence is not sent |
+| 720p at 30 fps | up to 1.9 Mbit/s |
+| 1080p at 30 fps | up to 4.3 Mbit/s |
+| 1080p at 60 fps | up to 6 Mbit/s |
+| 4K at 60 fps | up to 24 Mbit/s |
+
+The bandwidth choice halves or doubles the screen numbers. A screen where nothing moves costs almost nothing.
 
 ### Settings of the server
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `INVITE` | Code for creating an account. Without it anyone can | none |
+| `INVITE` | Code for creating an account. With it set, it cannot be changed in the app | a random one, which the server prints |
 | `ADDR` | Address and port to listen on | `127.0.0.1:3000` |
 | `DATA` | Folder for the database and the files | `data` |
+
+## Releases and updates
+
+Pushing a tag builds the app for Windows, Linux and macOS and publishes it:
+
+1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, and commit.
+2. `git tag v0.5.0 && git push origin v0.5.0`
+
+Installed apps look for a new release at every start, download it in the background, check it against GitHub's
+checksum and offer to restart. This works only while the repository is **public**, and only for people who use the
+programs from a release. It can be turned off in the settings. Whoever can publish releases here can run code on
+everyone's computer, so protect the GitHub account with two-factor authentication.
+
+The programs are not signed with a paid certificate. Windows shows "Windows protected your PC" the first time: choose
+More info, then Run anyway. On macOS and Linux run `chmod +x` on the file first, and on macOS also
+`xattr -d com.apple.quarantine`.
 
 ## Limits
 
 - Use headphones: there is no echo cancellation.
-- Screen share has no sound. It is up to 1920 pixels wide at 15 frames per second, or 1280 at 30.
+- Screen share has no sound. Pictures are encoded by the processor, not the graphics card, so 4K or 120 frames per
+  second need a fast one. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
+- A forgotten password can only be reset on a server that runs on its own.
 - An account is connected from one device at a time. Connecting from another ends the first connection.
 - On Wayland, push-to-talk may work only while the app's window is focused.
 - Files stay until their message is deleted. There is no limit on their total size.

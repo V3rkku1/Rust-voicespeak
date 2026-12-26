@@ -1,15 +1,15 @@
-use crate::{audio::Mixer, screen};
+use crate::{audio::Mixer, link, screen};
 use eframe::egui::{ColorImage, Context};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::Duration,
 };
 use tokio::{sync::mpsc as tokio_mpsc, time::timeout};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    Connector, connect_async_tls_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use voicespeak::*;
@@ -22,6 +22,7 @@ pub enum Event {
     Notice(String),
     /// The user chose this file to send.
     Picked(std::path::PathBuf),
+    PickedAvatar(std::path::PathBuf),
     Closed(String),
 }
 
@@ -31,6 +32,10 @@ pub type Frames = Arc<Mutex<HashMap<u32, ColorImage>>>;
 /// Dropping it, together with every clone of `out`, closes the connection.
 pub struct Net {
     pub out: Out,
+    /// Separate, so that voice and chat overtake waiting screens.
+    pub video: Out,
+    /// The address that answered.
+    pub url: Arc<OnceLock<String>>,
     pub events: mpsc::Receiver<Event>,
     pub events_tx: mpsc::Sender<Event>,
     pub mixer: Arc<Mixer>,
@@ -39,24 +44,38 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn connect(url: String, enter: &ClientMsg, ctx: Context) -> Self {
+    pub fn connect(address: String, enter: &ClientMsg, ctx: Context) -> Self {
         let (out, out_rx) = tokio_mpsc::channel(256);
+        let (video, video_rx) = tokio_mpsc::channel(8);
         let (events_tx, events) = mpsc::channel();
         let net = Net {
             out,
+            video,
+            url: Default::default(),
             events,
             events_tx,
             mixer: Default::default(),
             frames: Default::default(),
         };
         net.send(enter);
+        let url = net.url.clone();
         let (tx, mixer, frames) = (net.events_tx.clone(), net.mixer.clone(), net.frames.clone());
         thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())
-                .and_then(|rt| rt.block_on(run(url, out_rx, &tx, mixer, frames, &ctx)));
+                .and_then(|rt| {
+                    rt.block_on(run(
+                        address,
+                        &url,
+                        [out_rx, video_rx],
+                        &tx,
+                        mixer,
+                        frames,
+                        &ctx,
+                    ))
+                });
             let _ = tx.send(Event::Closed(result.err().unwrap_or("Disconnected".into())));
             ctx.request_repaint();
         });
@@ -74,25 +93,49 @@ pub fn send(out: &Out, msg: &ClientMsg) {
 }
 
 async fn run(
-    url: String,
-    mut out: tokio_mpsc::Receiver<Message>,
+    address: String,
+    url: &OnceLock<String>,
+    [mut out, mut video_out]: [tokio_mpsc::Receiver<Message>; 2],
     events: &mpsc::Sender<Event>,
     mixer: Arc<Mixer>,
     frames: Frames,
     ctx: &Context,
 ) -> Result<(), String> {
     let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE * 2));
-    // Nagle's algorithm would hold back small voice packets.
-    let connecting = connect_async_with_config(url, Some(config), true);
-    let (ws, _) = timeout(Duration::from_secs(10), connecting)
-        .await
-        .map_err(|_| "Server did not answer".to_string())?
-        .map_err(|e| e.to_string())?;
+    let tls = link::tls(&address).map(Arc::new);
+    let urls = link::urls(&address);
+    // With several addresses most are expected to fail, so do not wait long for each.
+    let patience = Duration::from_secs(if urls.len() > 1 { 4 } else { 10 });
+    let mut result = Err("That is not an address".to_string());
+    for base in urls {
+        let connector = tls.clone().map(Connector::Rustls);
+        // Nagle's algorithm would hold back small voice packets.
+        let connecting =
+            connect_async_tls_with_config(format!("{base}/ws"), Some(config), true, connector);
+        result = match timeout(patience, connecting).await {
+            Ok(Ok((ws, _))) => {
+                let _ = url.set(base);
+                Ok(ws)
+            }
+            Ok(Err(e)) => Err(format!("Cannot reach the server: {e}")),
+            Err(_) => Err("The server did not answer. Is it running?".into()),
+        };
+        if result.is_ok() {
+            break;
+        }
+    }
+    let ws = result?;
     let (mut sink, mut stream) = ws.split();
     let video = screen::decoder(frames, ctx.clone());
 
     let write = async {
-        while let Some(msg) = out.recv().await {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                msg = out.recv() => msg,
+                Some(msg) = video_out.recv() => Some(msg),
+            };
+            let Some(msg) = msg else { break };
             if sink.send(msg).await.is_err() {
                 break;
             }

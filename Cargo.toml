@@ -1,7 +1,9 @@
 [package]
 name = "voicespeak"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
+# The updater looks for releases here.
+repository = "https://github.com/v3rkku1/Rust-voicespeak"
 default-run = "voicespeak"
 
 [[bin]]
@@ -11,38 +13,43 @@ required-features = ["app"]
 
 [[bin]]
 name = "voicespeak-server"
-path = "src/server/main.rs"
+path = "src/bin/voicespeak-server.rs"
 required-features = ["server"]
 
 # Building only the server skips every audio, video and window library.
 [features]
 default = ["app", "server"]
+# The app contains the server too, for hosting with one click.
 app = [
-    "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:image", "dep:nnnoiseless", "dep:openh264", "dep:opus",
-    "dep:rfd", "dep:rustls", "dep:tokio-tungstenite", "dep:ureq", "dep:xcap",
+    "server", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
+    "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
+    "dep:tokio-tungstenite", "dep:xcap",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
 [dependencies]
 argon2 = { version = "0.5", features = ["std"], optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"], optional = true }
 cpal = { version = "0.18", optional = true }
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"], optional = true }
 futures-util = "0.3"
 global-hotkey = { version = "0.7", optional = true }
+igd-next = { version = "0.16", optional = true }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
 nnnoiseless = { version = "0.5", default-features = false, optional = true }
 openh264 = { version = "0.9", optional = true }
 opus = { version = "0.4", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots-no-provider"], optional = true }
 rfd = { version = "0.15", optional = true }
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
-# Only here to pick the TLS crypto backend that tokio-tungstenite and ureq use.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"], optional = true }
-ureq = { version = "3", default-features = false, features = ["platform-verifier", "rustls-no-provider"], optional = true }
 xcap = { version = "0.11", optional = true }
 
 # Unoptimised audio and video code is too slow for live calls.

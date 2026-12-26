@@ -3,9 +3,11 @@ use crate::{
     audio::{self, Controls, SPEAKING},
     files::{Files, Preview, is_image, size},
     net::Net,
-    screen::{self, Share},
-    settings::{Settings, percent},
-    theme::{accent, alert, avatar, card, dim, heading, icon, live, paint_avatar, primary},
+    screen::{Quality, Share},
+    settings::{Settings, percent, quality},
+    theme::{
+        accent, alert, avatar, card, dim, heading, icon, live, look, paint_avatar, panel, primary,
+    },
 };
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Popup, PopupCloseBehavior, Rect,
@@ -19,11 +21,29 @@ use std::{
 };
 use voicespeak::*;
 
-/// What the session borrows from the app.
+/// What the session borrows from the app for a frame.
 pub struct Env<'a> {
     pub net: &'a Net,
     pub settings: &'a Settings,
     pub controls: &'a Arc<Controls>,
+    /// This app hosts the server.
+    pub mine: bool,
+}
+
+/// What the session cannot do itself.
+pub enum Want {
+    Settings,
+    Invite,
+    StopHosting,
+    LogOut,
+    /// Remember this screen quality.
+    Quality(Quality),
+}
+
+struct Screen {
+    id: u32,
+    label: String,
+    size: (u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,10 +71,11 @@ enum Ask {
 
 pub struct Session {
     pub me: u32,
-    pub open_settings: bool,
+    pub wants: Vec<Want>,
+    pub server: Server,
     /// Shown for a few seconds.
     toast: Option<(String, Instant)>,
-    files: Files,
+    pub files: Files,
     rooms: Vec<Room>,
     people: Vec<Person>,
     dms: Vec<u32>,
@@ -81,8 +102,14 @@ pub struct Session {
     call: Option<[audio::Running; 2]>,
     call_opened: Instant,
     share: Option<Share>,
-    /// Screens to choose from, as id and label.
-    picker: Vec<(u32, String)>,
+    /// Screens to choose from while the share window is open, and the choices made there.
+    picker: Vec<Screen>,
+    picked: usize,
+    quality: Quality,
+    /// The enlarged screen covers the monitor.
+    full: bool,
+    /// Name being typed for the server.
+    server_name: String,
     screens: HashMap<u32, egui::TextureHandle>,
     enlarged: Option<u32>,
 }
@@ -129,6 +156,7 @@ fn first_room(rooms: &[Room]) -> View {
 impl Session {
     pub fn new(
         me: u32,
+        server: Server,
         files: Files,
         rooms: Vec<Room>,
         dms: Vec<u32>,
@@ -136,7 +164,8 @@ impl Session {
     ) -> Self {
         Self {
             me,
-            open_settings: false,
+            wants: vec![],
+            server,
             toast: None,
             files,
             view: first_room(&rooms),
@@ -162,6 +191,10 @@ impl Session {
             call_opened: Instant::now(),
             share: None,
             picker: vec![],
+            picked: 0,
+            quality: Quality::default(),
+            server_name: String::new(),
+            full: false,
             screens: HashMap::new(),
             enlarged: None,
         }
@@ -178,6 +211,7 @@ impl Session {
 
     pub fn receive(&mut self, msg: ServerMsg) {
         match msg {
+            ServerMsg::Server(server) => self.server = server,
             ServerMsg::Rooms(rooms) => {
                 self.rooms = rooms;
                 if let View::Chat(Place::Room(id)) | View::Voice(id) = self.view
@@ -277,8 +311,15 @@ impl Session {
         self.room(id).map_or("", |r| &r.name)
     }
 
-    fn role(&self) -> Role {
+    pub fn role(&self) -> Role {
         self.person(self.me).map_or(Role::Member, |p| p.role)
+    }
+
+    fn picture(&self, id: u32) -> Option<egui::TextureHandle> {
+        match self.files.preview(self.person(id)?.avatar.as_ref()?) {
+            Preview::Ready(picture) => Some(picture),
+            _ => None,
+        }
     }
 
     fn open_dm(&mut self, peer: u32) {
@@ -360,7 +401,7 @@ impl Session {
         env.net.send(&ClientMsg::Mic { muted, deaf });
     }
 
-    fn pick_screen(&mut self, env: &Env, ctx: &egui::Context) {
+    fn pick_screen(&mut self, env: &Env) {
         let screens = xcap::Monitor::all().unwrap_or_default();
         self.picker = screens
             .iter()
@@ -369,30 +410,33 @@ impl Session {
                     .friendly_name()
                     .or_else(|_| m.name())
                     .unwrap_or("Screen".into());
-                Some((
-                    m.id().ok()?,
-                    format!("{name}, {} x {}", m.width().ok()?, m.height().ok()?),
-                ))
+                let size = (m.width().ok()?, m.height().ok()?);
+                Some(Screen {
+                    id: m.id().ok()?,
+                    label: format!("{name}, {} x {}", size.0, size.1),
+                    size,
+                })
             })
             .collect();
-        match self.picker[..] {
-            [] => self.notice("No screen can be captured here"),
-            [(id, _)] => self.start_share(env, ctx, id),
-            _ => {}
+        self.picked = 0;
+        self.quality = env.settings.screen;
+        if self.picker.is_empty() {
+            self.notice("No screen can be captured here");
         }
     }
 
-    fn start_share(&mut self, env: &Env, ctx: &egui::Context, id: u32) {
+    fn start_share(&mut self, env: &Env, ctx: &egui::Context, id: u32, quality: Quality) {
         self.picker.clear();
         env.net.send(&ClientMsg::Share { on: true });
-        let (out, events) = (env.net.out.clone(), env.net.events_tx.clone());
-        self.share = Some(screen::share(
-            id,
-            env.settings.quality,
-            out,
-            events,
-            ctx.clone(),
-        ));
+        let (video, events) = (env.net.video.clone(), env.net.events_tx.clone());
+        self.share = Some(Share::start(id, quality, video, events, ctx.clone()));
+    }
+
+    /// Applies a changed quality to a running share.
+    pub fn restart_share(&mut self, env: &Env, ctx: &egui::Context) {
+        if let Some(id) = self.share.take().map(|s| s.monitor) {
+            self.start_share(env, ctx, id, env.settings.screen);
+        }
     }
 
     pub fn stop_share(&mut self, net: &Net) {
@@ -446,26 +490,38 @@ impl Session {
         };
         ui.ctx().request_repaint_after(Duration::from_millis(tick));
 
-        let gap = Frame::new().fill(ui.visuals().panel_fill).inner_margin(6);
+        // Columns differ by their shade, cards by the gaps between them.
+        let visuals = ui.visuals();
+        let (card, back) = (visuals.window_fill, visuals.panel_fill);
+        let (side_frame, frame) = if look(ui).floating {
+            let gap = Frame::new().fill(back).inner_margin(6);
+            (gap, gap)
+        } else {
+            let raised = visuals.extreme_bg_color;
+            let middle = card.lerp_to_gamma(raised, 0.4);
+            (Frame::new().fill(card), Frame::new().fill(middle))
+        };
         let side = |panel: egui::Panel, size| {
             panel
-                .frame(gap)
-                .resizable(false)
+                .frame(side_frame)
+                .resizable(true)
                 .show_separator_line(false)
-                .exact_size(size)
+                .default_size(size)
+                .size_range(190.0..=340.0)
         };
-        side(egui::Panel::left("rooms"), 250.0).show(ui, |ui| self.sidebar(ui, env));
+        side(egui::Panel::left("rooms"), 240.0).show(ui, |ui| self.sidebar(ui, env));
         if !self.hide_people {
             side(egui::Panel::right("people"), 210.0).show(ui, |ui| self.people_list(ui, env));
         }
         egui::CentralPanel::default()
-            .frame(gap)
+            .frame(frame)
             .show(ui, |ui| match self.view {
                 View::Chat(place) => self.chat_view(ui, env, place),
                 View::Voice(room) => self.voice_view(ui, env, room),
             });
         let ctx = ui.ctx().clone();
         self.picker_window(&ctx, env);
+        self.full_screen(&ctx);
         self.ask_window(&ctx, env);
         self.zoom_window(&ctx);
     }
@@ -478,16 +534,18 @@ impl Session {
                 if self.in_call() {
                     self.call_dock(ui, env);
                 }
-                card(ui, 10).show(ui, |ui| {
+                panel(ui, 10).fill(self.dock_fill(ui)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let Some(me) = self.person(self.me).cloned() else {
                             return;
                         };
                         let ring = self.speaking(env, self.me).then(|| live(ui));
-                        avatar(ui, &me.name, 34.0, ring);
+                        avatar(ui, &me.name, self.picture(self.me), 34.0, ring);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            self.open_settings = icon(ui, "⚙", "Settings", None, 30.0).clicked();
+                            if icon(ui, "⚙", "Settings", None, 30.0).clicked() {
+                                self.wants.push(Want::Settings);
+                            }
                             self.mic_buttons(ui, env, 30.0);
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(
@@ -499,22 +557,89 @@ impl Session {
                 });
             });
         let above = Frame::new().outer_margin(Margin {
-            bottom: 8,
+            bottom: if look(ui).floating { 8 } else { 0 },
             ..Margin::ZERO
         });
         egui::CentralPanel::default().frame(above).show(ui, |ui| {
-            card(ui, 14).show(ui, |ui| {
+            panel(ui, 12).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.label(
-                    RichText::new("voicespeak")
-                        .size(22.0)
-                        .strong()
-                        .color(accent(ui)),
-                );
-                ui.add_space(4.0);
+                self.server_menu(ui, env);
+                let invite = primary(ui, "Invite friends");
+                if ui
+                    .add_sized(vec2(ui.available_width(), 34.0), invite)
+                    .clicked()
+                {
+                    self.wants.push(Want::Invite);
+                }
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical().show(ui, |ui| self.room_list(ui, env));
             });
         });
+    }
+
+    fn dock_fill(&self, ui: &Ui) -> Color32 {
+        let visuals = ui.visuals();
+        if look(ui).floating {
+            visuals.window_fill
+        } else {
+            visuals.panel_fill.lerp_to_gamma(visuals.window_fill, 0.4)
+        }
+    }
+
+    /// The server's name, which opens what can be done with the server.
+    fn server_menu(&mut self, ui: &mut Ui, env: &Env) {
+        let title = RichText::new(&self.server.name).size(18.0).strong();
+        let button =
+            egui::Button::new((title, egui::Atom::grow(), RichText::new("⏷").color(dim(ui))));
+        let button = ui.add(
+            button
+                .truncate()
+                .frame_when_inactive(false)
+                .min_size(vec2(ui.available_width(), 38.0)),
+        );
+        if button.clicked() {
+            self.server_name = self.server.name.clone();
+        }
+        Popup::menu(&button)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(240.0)
+            .show(|ui| {
+                if self.role() == Role::Owner {
+                    heading(ui, "Server name");
+                    ui.horizontal(|ui| {
+                        let edit = egui::TextEdit::singleline(&mut self.server_name)
+                            .char_limit(MAX_NAME)
+                            .desired_width(140.0);
+                        ui.add(edit.margin(Margin::symmetric(10, 7)));
+                        let rename = primary(ui, "Rename");
+                        if ui.add_sized(vec2(70.0, 32.0), rename).clicked() {
+                            let name = self.server_name.clone();
+                            env.net.send(&ClientMsg::RenameServer { name });
+                            ui.close();
+                        }
+                    });
+                }
+                let wide = vec2(ui.available_width(), 34.0);
+                let red = alert(ui);
+                if env.mine
+                    && ui
+                        .add_sized(
+                            wide,
+                            egui::Button::new(RichText::new("Stop hosting").color(red)),
+                        )
+                        .clicked()
+                {
+                    self.wants.push(Want::StopHosting);
+                    ui.close();
+                }
+                if ui
+                    .add_sized(wide, egui::Button::new(RichText::new("Log out").color(red)))
+                    .clicked()
+                {
+                    self.wants.push(Want::LogOut);
+                    ui.close();
+                }
+            });
     }
 
     fn room_list(&mut self, ui: &mut Ui, env: &Env) {
@@ -546,6 +671,7 @@ impl Session {
                         avatar(
                             ui,
                             &p.name,
+                            self.picture(p.id),
                             22.0,
                             self.speaking(env, p.id).then(|| live(ui)),
                         );
@@ -582,6 +708,11 @@ impl Session {
         }
         if let Some(view) = go {
             self.show(view);
+            if let View::Voice(room) = view
+                && self.voice_room() != Some(room)
+            {
+                self.join_voice(env, room);
+            }
         }
     }
 
@@ -665,7 +796,7 @@ impl Session {
 
     fn call_dock(&mut self, ui: &mut Ui, env: &Env) {
         let room = self.voice_room();
-        card(ui, 12).show(ui, |ui| {
+        panel(ui, 12).fill(self.dock_fill(ui)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 let place = room.map_or("Joining", |r| self.room_name_of(r)).to_string();
@@ -703,12 +834,12 @@ impl Session {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(if look(ui).floating { 8.0 } else { 1.0 });
     }
 
     fn people_list(&mut self, ui: &mut Ui, env: &Env) {
         let mut write_to = None;
-        card(ui, 14).show(ui, |ui| {
+        panel(ui, 12).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
@@ -760,7 +891,7 @@ impl Session {
         }
         ui.style_mut().interaction.selectable_labels = false;
         let ring = self.speaking(env, p.id).then(|| live(&ui));
-        avatar(&mut ui, &p.name, 30.0, ring);
+        avatar(&mut ui, &p.name, self.picture(p.id), 30.0, ring);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(if detail.is_some() { 0.0 } else { 7.0 });
@@ -779,7 +910,7 @@ impl Session {
             .width(240.0)
             .show(|ui| {
                 ui.horizontal(|ui| {
-                    avatar(ui, &p.name, 40.0, None);
+                    avatar(ui, &p.name, self.picture(p.id), 40.0, None);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&p.name).size(18.0).strong());
                         ui.label(
@@ -838,7 +969,8 @@ impl Session {
         room: Option<u32>,
         add: impl FnOnce(&mut Self, &mut Ui),
     ) {
-        card(ui, 12).show(ui, |ui| {
+        let header = panel(ui, 12).fill(ui.visuals().window_fill);
+        header.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
@@ -928,15 +1060,16 @@ impl Session {
                 }
             }
         });
+        let margin = if look(ui).floating { 0 } else { 12 };
         egui::Panel::bottom("composer")
-            .frame(Frame::new())
+            .frame(Frame::new().inner_margin(Margin::symmetric(margin, margin)))
             .show_separator_line(false)
             .show(ui, |ui| self.composer(ui, env, place));
         let mut action = None;
         egui::CentralPanel::default()
             .frame(Frame::new().outer_margin(Margin::symmetric(0, 8)))
             .show(ui, |ui| {
-                card(ui, 10).show(ui, |ui| {
+                panel(ui, 10).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     let searching = !self.search.trim().is_empty();
                     let area = egui::ScrollArea::vertical()
@@ -1003,6 +1136,7 @@ impl Session {
             });
         }
         let mut last: Option<&Chat> = None;
+        let compact = look(ui).compact;
         for chat in chats {
             // Messages sent close together share one heading.
             let follows = chat.reply.is_none()
@@ -1011,7 +1145,11 @@ impl Session {
                     l.author == chat.author && chat.time.saturating_sub(l.time) < 300_000
                 });
             last = Some(chat);
-            ui.add_space(if follows { 0.0 } else { 8.0 });
+            ui.add_space(match (follows, compact) {
+                (true, _) => 0.0,
+                (_, true) => 2.0,
+                _ => 8.0,
+            });
             let background = ui.painter().add(egui::Shape::Noop);
             let row = Frame::new()
                 .inner_margin(Margin::symmetric(8, 3))
@@ -1043,6 +1181,7 @@ impl Session {
     }
 
     fn message(&self, ui: &mut Ui, chat: &Chat, follows: bool, action: &mut Option<Action>) {
+        let picture = if look(ui).compact { 22.0 } else { 38.0 };
         if let Some(reply) = &chat.reply {
             let quote = match &reply.original {
                 Some((author, text)) if text.is_empty() => {
@@ -1054,7 +1193,7 @@ impl Session {
                 None => "a deleted message".into(),
             };
             ui.horizontal(|ui| {
-                ui.add_space(46.0);
+                ui.add_space(picture + 8.0);
                 ui.add(
                     egui::Label::new(RichText::new(format!("↩ {quote}")).small().color(dim(ui)))
                         .truncate(),
@@ -1064,9 +1203,9 @@ impl Session {
         let author = self.name(chat.author);
         ui.horizontal_top(|ui| {
             if follows {
-                ui.add_space(46.0);
+                ui.add_space(picture + 8.0);
             } else {
-                avatar(ui, author, 38.0, None);
+                avatar(ui, author, self.picture(chat.author), picture, None);
             }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
@@ -1280,10 +1419,16 @@ impl Session {
 
     fn voice_view(&mut self, ui: &mut Ui, env: &Env, room: u32) {
         let title = format!("🔊 {}", self.room_name_of(room));
-        self.header(ui, env, title, Some(room), |_, _| {});
+        let speed = self.share.as_mut().map(|s| s.speed().to_string());
+        self.header(ui, env, title, Some(room), |_, ui| {
+            if let Some(speed) = speed {
+                ui.label(RichText::new(format!("You share {speed}")).color(live(ui)));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+        });
         let here = self.voice_room() == Some(room);
         egui::Panel::bottom("call controls")
-            .frame(card(ui, 12))
+            .frame(panel(ui, 12))
             .show_separator_line(false)
             .show(ui, |ui| {
                 // A centered row needs its width up front.
@@ -1319,7 +1464,7 @@ impl Session {
                         if sharing {
                             self.stop_share(env.net)
                         } else {
-                            self.pick_screen(env, &ui.ctx().clone())
+                            self.pick_screen(env)
                         }
                     }
                     let red = Some(alert(ui));
@@ -1349,15 +1494,21 @@ impl Session {
         if let Some(one) = shown.iter().find(|p| Some(p.id) == self.enlarged) {
             shown = vec![one];
         }
-        let mut clicked = None;
+        let (mut clicked, mut full) = (None, None);
         for (rect, p) in grid(ui.available_rect_before_wrap(), shown.len())
             .into_iter()
             .zip(&shown)
         {
             let tile = ui.interact(rect, ui.id().with(p.id), Sense::click());
+            let focused = tile.has_focus();
             tile.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
-            if tile.clicked() {
+            if tile.double_clicked() && self.screens.contains_key(&p.id) {
+                full = Some(p.id);
+            } else if tile.clicked() {
                 clicked = Some(p.id);
+            }
+            if self.screens.contains_key(&p.id) {
+                tile.on_hover_text("Click to enlarge, double-click for full screen");
             }
             let speaking = self.speaking(env, p.id);
             ui.painter().rect_filled(rect, 16, ui.visuals().window_fill);
@@ -1370,14 +1521,10 @@ impl Session {
                     .paint_at(ui, Rect::from_center_size(rect.center(), size));
             } else {
                 let size = (rect.height() * 0.4).min(rect.width() * 0.4).min(110.0);
-                paint_avatar(
-                    ui.painter(),
-                    Rect::from_center_size(rect.center(), vec2(size, size)),
-                    &p.name,
-                    None,
-                );
+                let place = Rect::from_center_size(rect.center(), vec2(size, size));
+                paint_avatar(ui, place, &p.name, self.picture(p.id), None);
             }
-            if speaking || tile.has_focus() {
+            if speaking || focused {
                 let color = if speaking { live(ui) } else { accent(ui) };
                 ui.painter()
                     .rect_stroke(rect, 16, (2.5, color), egui::StrokeKind::Inside);
@@ -1402,7 +1549,10 @@ impl Session {
             ui.painter()
                 .galley(label.min + vec2(8.0, 4.0), text, Color32::WHITE);
         }
-        if clicked.is_some() {
+        if full.is_some() {
+            self.enlarged = full;
+            self.set_full(ui.ctx(), true);
+        } else if clicked.is_some() {
             self.enlarged = if self.enlarged == clicked {
                 None
             } else {
@@ -1415,20 +1565,60 @@ impl Session {
         if self.picker.is_empty() {
             return;
         }
-        let mut chosen = None;
         let modal = egui::Modal::new("picker".into()).show(ctx, |ui| {
-            ui.label(RichText::new("Which screen?").size(18.0).strong());
-            for (id, label) in &self.picker {
-                if ui.button(label).clicked() {
-                    chosen = Some(*id);
-                }
+            ui.set_width(430.0);
+            ui.label(RichText::new("Share your screen").size(20.0).strong());
+            for (i, screen) in self.picker.iter().enumerate() {
+                ui.selectable_value(&mut self.picked, i, &screen.label);
             }
+            ui.add_space(4.0);
+            quality(ui, &mut self.quality, self.picker[self.picked].size);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let share = ui.add(primary(ui, "Start sharing")).clicked();
+                (share, ui.button("Cancel").clicked())
+            })
+            .inner
         });
-        if let Some(id) = chosen {
-            self.start_share(env, ctx, id);
-        } else if modal.should_close() {
+        let (share, cancel) = modal.inner;
+        if share {
+            self.wants.push(Want::Quality(self.quality));
+            self.start_share(env, ctx, self.picker[self.picked].id, self.quality);
+        } else if cancel || modal.should_close() {
             self.picker.clear();
         }
+    }
+
+    /// The enlarged screen on the whole monitor, until a click or Esc.
+    fn full_screen(&mut self, ctx: &egui::Context) {
+        if !self.full {
+            return;
+        }
+        let screen = self.enlarged.and_then(|id| self.screens.get(&id));
+        let leave = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let area = egui::Area::new("full screen".into()).order(egui::Order::Foreground);
+        let clicked = area
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let all = ctx.content_rect();
+                ui.painter().rect_filled(all, 0, Color32::BLACK);
+                if let Some(screen) = screen {
+                    let size = screen.size_vec2();
+                    let size = size * (all.width() / size.x).min(all.height() / size.y);
+                    egui::Image::new(screen)
+                        .paint_at(ui, Rect::from_center_size(all.center(), size));
+                }
+                ui.allocate_rect(all, Sense::click()).clicked()
+            })
+            .inner;
+        if leave || clicked || screen.is_none() {
+            self.set_full(ctx, false);
+        }
+    }
+
+    fn set_full(&mut self, ctx: &egui::Context, full: bool) {
+        self.full = full;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(full));
     }
 
     fn ask_window(&mut self, ctx: &egui::Context, env: &Env) {
@@ -1442,7 +1632,7 @@ impl Session {
             ),
             Ask::Ban(id) => (
                 format!("Ban {}?", self.name(id)),
-                "They are disconnected and cannot log in until the ban is lifted. Their messages stay.",
+                "They are disconnected and cannot log in until the ban is lifted. Their messages stay. If they still have the invite link, also make a new one, or they can come back under another name.",
                 "Ban",
                 ClientMsg::Ban { id, banned: true },
             ),

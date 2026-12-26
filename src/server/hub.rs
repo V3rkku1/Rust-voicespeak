@@ -1,11 +1,16 @@
 //! Who is connected, what they may do, and who hears about it.
-use crate::{Refused, store::Store};
+use super::{
+    Refused,
+    store::{Store, random_id},
+};
+use crate::*;
 use axum::{body::Bytes, extract::ws::Message};
 use std::collections::HashSet;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
-use voicespeak::*;
 
 pub const QUEUE: usize = 256;
+/// Video frames a slow viewer may lag behind.
+const VIDEO_QUEUE: usize = 30;
 const MAX_ROOMS: usize = 100;
 
 type Result<T> = std::result::Result<T, Refused>;
@@ -15,6 +20,8 @@ struct Client {
     /// Tells this connection apart from a later one of the same account.
     token: String,
     tx: Sender<Message>,
+    /// Separate, so that voice and chat overtake waiting screens.
+    video: Sender<Message>,
     voice: Option<u32>,
     sharing: bool,
     muted: bool,
@@ -25,6 +32,9 @@ struct Client {
 
 pub struct Hub {
     pub store: Store,
+    pub server: Server,
+    /// The invite code comes from the server's configuration.
+    fixed_invite: bool,
     clients: Vec<Client>,
 }
 
@@ -55,11 +65,20 @@ fn clean_text(text: &str, has_file: bool) -> Result<String> {
 }
 
 impl Hub {
-    pub fn new(store: Store) -> Self {
-        Self {
+    pub fn new(store: Store, invite: Option<String>) -> Result<Self> {
+        let fixed_invite = invite.is_some();
+        let invite = match invite {
+            Some(invite) => invite,
+            None => store.setting("invite")?.unwrap_or_else(random_id),
+        };
+        store.set("invite", &invite)?;
+        let name = store.setting("name")?.unwrap_or("Voicespeak".into());
+        Ok(Self {
             store,
+            server: Server { name, invite },
+            fixed_invite,
             clients: vec![],
-        }
+        })
     }
 
     // A client whose queue is full is dropped here; its closed channel then ends its socket.
@@ -74,13 +93,14 @@ impl Hub {
     }
 
     fn broadcast_people(&mut self) -> Result<()> {
-        let person = |u: crate::store::User| {
+        let person = |u: super::store::User| {
             let c = self.clients.iter().find(|c| c.id == u.id);
             Person {
                 id: u.id,
                 name: u.name,
                 role: u.role,
                 banned: u.banned,
+                avatar: u.avatar,
                 online: c.is_some(),
                 voice: c.and_then(|c| c.voice),
                 sharing: c.is_some_and(|c| c.sharing),
@@ -117,18 +137,27 @@ impl Hub {
         Ok(())
     }
 
-    pub fn join(&mut self, id: u32, token: String) -> Result<Receiver<Message>> {
+    /// Returns the queue of chat and voice, then the one of video.
+    pub fn join(
+        &mut self,
+        id: u32,
+        token: String,
+        login: Option<String>,
+    ) -> Result<[Receiver<Message>; 2]> {
         // One connection per account: the newest wins, so a dead one never locks its owner out.
         let elsewhere = ServerMsg::Error("This account connected from somewhere else".into());
         self.send(&elsewhere, |c| c == id);
         self.clients.retain(|c| c.id != id);
 
         let (tx, rx) = channel(QUEUE);
+        let (video, video_rx) = channel(VIDEO_QUEUE);
         let store = &self.store;
         let (rooms, dms, unread) = (store.rooms()?, store.dms(id)?, store.unread(id)?);
         let _ = tx.try_send(encode(&ServerMsg::Welcome {
             id,
             token: token.clone(),
+            login,
+            server: self.server.clone(),
             rooms,
             dms,
             unread,
@@ -137,6 +166,7 @@ impl Hub {
             id,
             token,
             tx,
+            video,
             voice: None,
             sharing: false,
             muted: false,
@@ -144,7 +174,7 @@ impl Hub {
             synced: HashSet::new(),
         });
         self.broadcast_people()?;
-        Ok(rx)
+        Ok([rx, video_rx])
     }
 
     pub fn leave(&mut self, token: &str) {
@@ -187,6 +217,26 @@ impl Hub {
                 self.store.rename_user(me, &clean_name(&name)?)?;
                 self.broadcast_people()?;
             }
+            ClientMsg::SetAvatar { file } => {
+                self.store.set_avatar(me, file.as_deref())?;
+                self.broadcast_people()?;
+            }
+            ClientMsg::RenameServer { name } => {
+                self.need(me, Role::Owner)?;
+                self.server.name = clean_name(&name)?;
+                self.store.set("name", &self.server.name)?;
+                self.broadcast(&ServerMsg::Server(self.server.clone()));
+            }
+            ClientMsg::NewInvite => {
+                self.need(me, Role::Moderator)?;
+                if self.fixed_invite {
+                    return Err("The invite code is set where the server runs".into());
+                }
+                self.server.invite = random_id();
+                self.store.set("invite", &self.server.invite)?;
+                self.broadcast(&ServerMsg::Server(self.server.clone()));
+            }
+            ClientMsg::LogOut { token } => self.store.delete_login(&token)?,
             ClientMsg::Chat {
                 place,
                 text,
@@ -340,6 +390,7 @@ impl Hub {
             }
             // Handled before a connection reaches the hub, or outside its lock.
             ClientMsg::Login { .. }
+            | ClientMsg::Resume { .. }
             | ClientMsg::Register { .. }
             | ClientMsg::ChangePassword { .. } => {}
         }
@@ -374,21 +425,17 @@ impl Hub {
             .filter(|c| c.id != id && c.voice == Some(room))
         {
             // Late media is useless: slow links lose video first, then voice, and never chat.
-            let queued = c.tx.max_capacity() - c.tx.capacity();
-            let send = match kind {
-                VOICE => queued < 50,
-                _ if queued >= 15 => {
-                    c.synced.remove(&id);
-                    false
+            if kind == VOICE {
+                if c.tx.max_capacity() - c.tx.capacity() < 50 {
+                    let _ = c.tx.try_send(out.clone());
                 }
-                VIDEO_KEY => {
+            } else if kind == VIDEO_KEY || c.synced.contains(&id) {
+                // After a lost frame the rest is undecodable until the next key frame.
+                if c.video.try_send(out.clone()).is_ok() {
                     c.synced.insert(id);
-                    true
+                } else {
+                    c.synced.remove(&id);
                 }
-                _ => c.synced.contains(&id),
-            };
-            if send {
-                let _ = c.tx.try_send(out.clone());
             }
         }
     }
@@ -397,11 +444,12 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::random_id;
 
     struct Test {
         hub: Hub,
         dir: std::path::PathBuf,
+        /// Kept open, in the order of connecting.
+        video: Vec<Receiver<Message>>,
     }
 
     impl Drop for Test {
@@ -414,8 +462,9 @@ mod tests {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("voicespeak-test-{}", random_id()));
             Self {
-                hub: Hub::new(Store::open(&dir).unwrap()),
+                hub: Hub::new(Store::open(&dir).unwrap(), None).unwrap(),
                 dir,
+                video: vec![],
             }
         }
         /// Registers someone whose token is their name, and connects them.
@@ -424,7 +473,8 @@ mod tests {
             (id, self.connect(id, name))
         }
         fn connect(&mut self, id: u32, name: &str) -> Receiver<Message> {
-            let mut rx = self.hub.join(id, name.into()).unwrap();
+            let [mut rx, video] = self.hub.join(id, name.into(), None).unwrap();
+            self.video.push(video);
             drain(&mut rx);
             rx
         }
@@ -478,7 +528,9 @@ mod tests {
         t.say("Ann", Place::Room(99), "no such room");
         t.say("Ann", LOBBY, &"x".repeat(MAX_TEXT + 1));
 
-        t.hub = Hub::new(Store::open(&t.dir).unwrap());
+        let invite = t.hub.server.invite.clone();
+        t.hub = Hub::new(Store::open(&t.dir).unwrap(), None).unwrap();
+        assert_eq!(t.hub.server.invite, invite);
         let page = t.hub.store.history(ann, LOBBY, None, "").unwrap();
         assert_eq!(
             (page.len(), page[0].text.as_str(), page[49].text.as_str()),
@@ -610,6 +662,8 @@ mod tests {
                 name: "x".into(),
             },
             ClientMsg::DeleteRoom { id: 1 },
+            ClientMsg::NewInvite,
+            ClientMsg::RenameServer { name: "x".into() },
             ClientMsg::SetRole {
                 id: ann,
                 role: Role::Moderator,
@@ -734,6 +788,30 @@ mod tests {
     }
 
     #[test]
+    fn profile_pictures() {
+        let mut t = Test::new();
+        let (ann, _arx) = t.add("ann");
+        let (bob, mut brx) = t.add("bob");
+        for (id, size) in [("p1", 4), ("p2", 4), ("big", MAX_AVATAR + 1)] {
+            std::fs::write(t.hub.store.path_of(id), "data").unwrap();
+            t.hub.store.add_file(ann, id, "me.png", size).unwrap();
+        }
+        let set = |file: &str| ClientMsg::SetAvatar {
+            file: Some(file.into()),
+        };
+        drain(&mut brx);
+        t.hub.handle("bob", set("p1"));
+        assert!(refused(&mut brx), "someone else's upload");
+        assert!(t.hub.store.file_for(bob, "p1").is_err());
+        t.hub.handle("ann", set("p1"));
+        t.hub.handle("ann", set("big"));
+        assert_eq!(t.hub.store.user(ann).unwrap().avatar.as_deref(), Some("p1"));
+        assert!(t.hub.store.file_for(bob, "p1").is_ok());
+        t.hub.handle("ann", set("p2"));
+        assert!(!t.hub.store.path_of("p1").exists() && t.hub.store.path_of("p2").exists());
+    }
+
+    #[test]
     fn a_second_connection_replaces_the_first() {
         let mut t = Test::new();
         let (ann, mut old) = t.add("ann");
@@ -759,6 +837,7 @@ mod tests {
         let (a, _arx) = t.add("ann");
         let (_, mut brx) = t.add("bob");
         let (_, mut crx) = t.add("cat");
+        let mut screen = t.video.remove(1);
         t.hub.handle("ann", ClientMsg::Share { on: true });
         assert!(!t.hub.clients[0].sharing, "sharing needs voice");
         for (who, room) in [("ann", 4), ("bob", 4), ("cat", 5)] {
@@ -766,29 +845,29 @@ mod tests {
         }
         drain(&mut brx);
         t.hub.media("ann", &[VIDEO_KEY, 7]);
-        assert!(brx.try_recv().is_err(), "not sharing yet");
+        assert!(screen.try_recv().is_err(), "not sharing yet");
         t.hub.handle("ann", ClientMsg::Share { on: true });
         drain(&mut brx);
         drain(&mut crx);
         t.hub.media("ann", &[VIDEO, 7]);
-        assert!(brx.try_recv().is_err(), "video starts at a key frame");
+        assert!(screen.try_recv().is_err(), "video starts at a key frame");
         t.hub.media("ann", &[VIDEO_KEY, 7]);
         assert_eq!(
-            brx.try_recv().unwrap().into_data()[..],
+            screen.try_recv().unwrap().into_data()[..],
             [VIDEO_KEY, a as u8, 0, 0, 0, 7]
         );
 
         for _ in 0..40 {
             t.hub.media("ann", &[VIDEO, 7]);
         }
-        drain(&mut brx);
+        t.hub.media("ann", &[VOICE, 7]);
+        assert!(brx.try_recv().is_ok(), "voice passes a full video queue");
+        drain(&mut screen);
         t.hub.media("ann", &[VIDEO, 7]);
         assert!(
-            brx.try_recv().is_err(),
+            screen.try_recv().is_err(),
             "after a gap, wait for the next key frame"
         );
-        t.hub.media("ann", &[VOICE, 7]);
-        assert!(brx.try_recv().is_ok());
         t.hub.media("ann", &[]);
         assert!(crx.try_recv().is_err(), "other rooms hear nothing");
     }

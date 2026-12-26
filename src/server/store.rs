@@ -1,5 +1,6 @@
 //! Everything that survives a restart: a SQLite database, and uploaded files next to it.
-use crate::Refused;
+use super::Refused;
+use crate::*;
 use argon2::{
     Argon2,
     password_hash::{
@@ -8,12 +9,12 @@ use argon2::{
     },
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-use voicespeak::*;
 
 type Result<T> = std::result::Result<T, Refused>;
 
@@ -27,6 +28,7 @@ pub struct User {
     pub name: String,
     pub role: Role,
     pub banned: bool,
+    pub avatar: Option<String>,
 }
 
 /// One stored message. `peer` is set for direct messages, `room` for the others.
@@ -88,6 +90,7 @@ fn user(row: &Row) -> rusqlite::Result<User> {
         name: row.get(1)?,
         role,
         banned: row.get(3)?,
+        avatar: row.get(4)?,
     })
 }
 
@@ -120,6 +123,18 @@ INSERT INTO rooms(name, voice) VALUES ('lobby', 0), ('games', 0), ('music', 0), 
 PRAGMA user_version = 1;
 ";
 
+const VERSION_2: &str = "
+ALTER TABLE users ADD avatar TEXT;
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE logins(token TEXT PRIMARY KEY, user INTEGER NOT NULL REFERENCES users, used INTEGER NOT NULL) WITHOUT ROWID;
+PRAGMA user_version = 2;
+";
+
+/// Tokens are random, so unlike passwords they need no slow hash.
+fn digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token))
+}
+
 impl Store {
     pub fn open(dir: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let files = dir.join("files");
@@ -135,8 +150,9 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
         match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
-            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-            1 => {}
+            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} {VERSION_2} COMMIT;"))?,
+            1 => db.execute_batch(&format!("BEGIN; {VERSION_2} COMMIT;"))?,
+            2 => {}
             newer => {
                 return Err(
                     format!("the database is version {newer}, made by a newer server").into(),
@@ -146,12 +162,76 @@ impl Store {
         Ok(Self { db, files })
     }
 
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        let sql = "SELECT value FROM settings WHERE key = ?";
+        Ok(self.db.query_row(sql, [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings VALUES (?, ?)",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
     // Accounts
+
+    /// Creates a token that logs this account in for as long as it is used now and then.
+    pub fn add_login(&self, user: u32) -> Result<String> {
+        const DAYS_90: u64 = 90 * 86_400_000;
+        self.db.execute(
+            "DELETE FROM logins WHERE used < ?",
+            [now().saturating_sub(DAYS_90)],
+        )?;
+        let token = random_id();
+        self.db.execute(
+            "INSERT INTO logins VALUES (?, ?, ?)",
+            params![digest(&token), user, now()],
+        )?;
+        Ok(token)
+    }
+
+    pub fn use_login(&self, token: &str) -> Result<Option<u32>> {
+        let sql = "UPDATE logins SET used = ? WHERE token = ? RETURNING user";
+        let key = params![now(), digest(token)];
+        Ok(self.db.query_row(sql, key, |r| r.get(0)).optional()?)
+    }
+
+    pub fn delete_login(&self, token: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM logins WHERE token = ?", [digest(token)])?;
+        Ok(())
+    }
+
+    pub fn set_avatar(&self, user: u32, file: Option<&str>) -> Result<()> {
+        if let Some(file) = file {
+            let sql =
+                "SELECT 1 FROM files WHERE id = ? AND owner = ? AND message IS NULL AND size <= ?";
+            if !self
+                .db
+                .prepare(sql)?
+                .exists(params![file, user, MAX_AVATAR])?
+            {
+                return Err("That picture cannot be used".into());
+            }
+        }
+        // time 0 lets the next sweep remove the old one.
+        self.db.execute(
+            "UPDATE files SET time = 0 WHERE id = (SELECT avatar FROM users WHERE id = ?)",
+            [user],
+        )?;
+        self.db.execute(
+            "UPDATE users SET avatar = ? WHERE id = ?",
+            params![file, user],
+        )?;
+        self.sweep_files()
+    }
 
     pub fn users(&self) -> Result<Vec<User>> {
         let mut query = self
             .db
-            .prepare_cached("SELECT id, name, role, banned FROM users ORDER BY key")?;
+            .prepare_cached("SELECT id, name, role, banned, avatar FROM users ORDER BY key")?;
         Ok(query
             .query_map([], user)?
             .collect::<rusqlite::Result<_>>()?)
@@ -161,7 +241,7 @@ impl Store {
         let found = self
             .db
             .query_row(
-                "SELECT id, name, role, banned FROM users WHERE id = ?",
+                "SELECT id, name, role, banned, avatar FROM users WHERE id = ?",
                 [id],
                 user,
             )
@@ -171,10 +251,10 @@ impl Store {
 
     /// The account and its password hash.
     pub fn find_user(&self, name: &str) -> Result<Option<(User, String)>> {
-        let sql = "SELECT id, name, role, banned, password FROM users WHERE key = ?";
+        let sql = "SELECT id, name, role, banned, avatar, password FROM users WHERE key = ?";
         Ok(self
             .db
-            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(4)?)))
+            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(5)?)))
             .optional()?)
     }
 
@@ -213,6 +293,8 @@ impl Store {
             "UPDATE users SET password = ? WHERE id = ?",
             params![hash, id],
         )?;
+        // Whoever knew the old password may be logged in with it.
+        self.db.execute("DELETE FROM logins WHERE user = ?", [id])?;
         Ok(())
     }
 
@@ -512,8 +594,12 @@ impl Store {
         self.files.join(id)
     }
 
-    /// Where the file is, if `viewer` can read the message it belongs to.
+    /// Where the file is, if it is a profile picture or `viewer` can read the message it belongs to.
     pub fn file_for(&self, viewer: u32, id: &str) -> Result<PathBuf> {
+        let avatar = "SELECT 1 FROM users WHERE avatar = ?";
+        if self.db.prepare_cached(avatar)?.exists([id])? {
+            return Ok(self.path_of(id));
+        }
         let message = self
             .db
             .query_row("SELECT message FROM files WHERE id = ?", [id], |r| {
@@ -531,9 +617,10 @@ impl Store {
     /// Deletes files whose message is gone, or that were uploaded over an hour ago and never sent.
     fn sweep_files(&self) -> Result<()> {
         let old = now().saturating_sub(3_600_000);
-        let mut query = self
-            .db
-            .prepare_cached("SELECT id FROM files WHERE message IS NULL AND time < ?")?;
+        let mut query = self.db.prepare_cached(
+            "SELECT id FROM files WHERE message IS NULL AND time < ?
+            AND id NOT IN (SELECT avatar FROM users WHERE avatar IS NOT NULL)",
+        )?;
         let ids = query
             .query_map([old], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

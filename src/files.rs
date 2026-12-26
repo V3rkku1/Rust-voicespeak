@@ -1,19 +1,19 @@
 //! Uploads, downloads and image previews. Each runs on its own thread and its own connection, so voice never waits.
-use crate::net::{Event, Out, send};
+use crate::{
+    link,
+    net::{Event, Out, send},
+};
 use eframe::egui::{ColorImage, Context, TextureHandle};
-use image::{ImageReader, Limits};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
+use reqwest::blocking::{Client, RequestBuilder};
 use std::{
     collections::HashMap,
     fs,
-    io::Cursor,
+    io::{Cursor, Read},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
-};
-use ureq::{
-    Agent,
-    tls::{RootCerts, TlsConfig},
 };
 use voicespeak::*;
 
@@ -31,7 +31,7 @@ pub enum Preview {
 pub struct Files {
     url: String,
     token: String,
-    agent: Agent,
+    client: Client,
     out: Out,
     events: mpsc::Sender<Event>,
     ctx: Context,
@@ -39,11 +39,13 @@ pub struct Files {
     previews: Arc<Mutex<HashMap<String, Preview>>>,
 }
 
+const IMAGES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
 pub fn is_image(name: &str) -> bool {
     let name = name.to_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+    IMAGES
         .iter()
-        .any(|e| name.ends_with(e))
+        .any(|e| name.strip_suffix(e).is_some_and(|n| n.ends_with('.')))
 }
 
 pub fn size(bytes: u64) -> String {
@@ -61,30 +63,28 @@ fn wait<T>(dialog: impl Future<Output = T>) -> Option<T> {
 }
 
 impl Files {
-    /// `server` is the address of the WebSocket, whose path is `/ws`.
+    /// `url` is the one of the server's `address` that answered.
     pub fn new(
-        server: &str,
+        address: &str,
+        url: &str,
         token: String,
         out: Out,
         events: mpsc::Sender<Event>,
         ctx: Context,
     ) -> Self {
-        let url = format!(
-            "http{}files",
-            server.trim_start_matches("ws").trim_end_matches("ws")
-        );
-        let tls = TlsConfig::builder()
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(Duration::from_secs(300)))
-            .build()
-            .into();
+        let url = format!("http{}/files", url.trim_start_matches("ws"));
+        // The WebSocket connects directly too.
+        let mut client = Client::builder()
+            .timeout(Duration::from_secs(300))
+            .no_proxy();
+        if let Some(tls) = link::tls(address) {
+            client = client.use_preconfigured_tls(tls);
+        }
+        let client = client.build().unwrap_or_default();
         Self {
             url,
             token,
-            agent,
+            client,
             out,
             events,
             ctx,
@@ -99,10 +99,33 @@ impl Files {
 
     /// Asks for a file. The answer arrives as `Event::Picked`.
     pub fn pick(&self) {
-        let (files, dialog) = (self.clone(), rfd::AsyncFileDialog::new().pick_file());
+        self.ask(rfd::AsyncFileDialog::new(), Event::Picked);
+    }
+
+    /// Asks for a picture. The answer arrives as `Event::PickedAvatar`.
+    pub fn pick_avatar(&self) {
+        let dialog = rfd::AsyncFileDialog::new().add_filter("Pictures", &IMAGES);
+        self.ask(dialog, Event::PickedAvatar);
+    }
+
+    fn ask(&self, dialog: rfd::AsyncFileDialog, answer: fn(PathBuf) -> Event) {
+        let (files, dialog) = (self.clone(), dialog.pick_file());
         thread::spawn(move || {
             if let Some(Some(file)) = wait(dialog) {
-                files.report(Event::Picked(file.path().into()));
+                files.report(answer(file.path().into()));
+            }
+        });
+    }
+
+    /// Cuts the picture to a small square and makes it the profile picture.
+    pub fn set_avatar(&self, path: PathBuf) {
+        let files = self.clone();
+        thread::spawn(move || {
+            let small = fs::read(path).map_err(|e| e.to_string());
+            let small = small.and_then(|d| avatar(&d).ok_or("this is not a picture".into()));
+            match small.and_then(|d| files.upload(d, "avatar.png").map_err(|e| e.to_string())) {
+                Ok(id) => send(&files.out, &ClientMsg::SetAvatar { file: Some(id) }),
+                Err(e) => files.report(Event::Notice(format!("The picture was not changed: {e}"))),
             }
         });
     }
@@ -110,7 +133,7 @@ impl Files {
     /// Uploads the file, then sends the message it belongs to.
     pub fn send(&self, path: PathBuf, place: Place, text: String, reply: Option<u64>) {
         let files = self.clone();
-        thread::spawn(move || match files.upload(&path) {
+        thread::spawn(move || match files.upload_file(&path) {
             Ok(id) => send(
                 &files.out,
                 &ClientMsg::Chat {
@@ -124,33 +147,29 @@ impl Files {
         });
     }
 
-    fn upload(&self, path: &PathBuf) -> Result<String, Box<dyn std::error::Error>> {
+    fn upload_file(&self, path: &PathBuf) -> Result<String, Box<dyn std::error::Error>> {
         if fs::metadata(path)?.len() > MAX_FILE as u64 {
             return Err(format!("files can have up to {} MB", MAX_FILE / 1024 / 1024).into());
         }
         let name = path.file_name().ok_or("not a file")?.to_string_lossy();
-        let request = self
-            .agent
-            .post(&self.url)
-            .query("name", name)
-            .header("Authorization", format!("Bearer {}", self.token));
-        Ok(request
-            .send(&fs::read(path)?[..])?
-            .body_mut()
-            .read_to_string()?)
+        Ok(self.upload(fs::read(path)?, &name)?)
     }
 
-    fn download(&self, id: &str) -> Result<Vec<u8>, ureq::Error> {
-        let request = self
-            .agent
-            .get(format!("{}/{id}", self.url))
-            .header("Authorization", format!("Bearer {}", self.token));
-        request
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(MAX_FILE as u64 + 1)
-            .read_to_vec()
+    fn upload(&self, data: Vec<u8>, name: &str) -> reqwest::Result<String> {
+        let request = self.client.post(&self.url).query(&[("name", name)]);
+        self.call(request.body(data))?.text()
+    }
+
+    fn call(&self, request: RequestBuilder) -> reqwest::Result<reqwest::blocking::Response> {
+        request.bearer_auth(&self.token).send()?.error_for_status()
+    }
+
+    fn download(&self, id: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let response = self.call(self.client.get(format!("{}/{id}", self.url)))?;
+        let mut data = vec![];
+        // The server could send without end.
+        response.take(MAX_FILE as u64).read_to_end(&mut data)?;
+        Ok(data)
     }
 
     pub fn save(&self, file: &FileInfo) {
@@ -192,7 +211,7 @@ impl Files {
     }
 }
 
-fn decode(data: &[u8]) -> Option<ColorImage> {
+fn read(data: &[u8]) -> Option<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -204,7 +223,18 @@ fn decode(data: &[u8]) -> Option<ColorImage> {
         limits.max_alloc,
     ) = (Some(12_000), Some(12_000), Some(256 << 20));
     reader.limits(limits);
-    let mut image = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+fn avatar(data: &[u8]) -> Option<Vec<u8>> {
+    let image = read(data)?.resize_to_fill(256, 256, FilterType::Triangle);
+    let mut out = Cursor::new(vec![]);
+    image.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn decode(data: &[u8]) -> Option<ColorImage> {
+    let mut image = read(data)?;
     if image.width().max(image.height()) > PREVIEW {
         image = image.thumbnail(PREVIEW, PREVIEW);
     }
@@ -229,6 +259,11 @@ mod tests {
             data.into_inner()
         };
         assert_eq!(decode(&png(3200, 1600)).unwrap().size, [1600, 800]);
+        assert_eq!(
+            decode(&avatar(&png(900, 300)).unwrap()).unwrap().size,
+            [256; 2]
+        );
+        assert!(is_image("Cat.PNG") && !is_image("png"));
         assert!(decode(&png(12_001, 1)).is_none() && decode(b"not a picture").is_none());
     }
 }

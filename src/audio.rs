@@ -1,6 +1,7 @@
 use crate::net::Out;
 use cpal::{
-    ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
+    BufferSize, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use nnnoiseless::DenoiseState;
@@ -18,15 +19,53 @@ use voicespeak::VOICE;
 const RATE: usize = 48_000;
 /// 20 ms, the usual Opus frame.
 const FRAME: usize = RATE / 50;
-/// Buffered before playback starts, to ride out uneven arrival.
-const LEAD: usize = FRAME * 3;
+/// Buffered before playback starts, to ride out uneven arrival. Grows while a connection is unsteady.
+const MIN_LEAD: usize = FRAME * 2;
+const MAX_LEAD: usize = FRAME * 8;
 const MAX_LAG: usize = FRAME * 12;
+/// How often, in packets, the delay of a steady connection is cut back. This is 2 s.
+const REVIEW: u32 = 100;
+/// Quieter than this is not sent, once it has lasted `HOLD` frames.
+const SILENCE: f32 = 0.0008;
+const HOLD: u32 = 20;
 
 struct Speaker {
     decoder: opus::Decoder,
     buffer: VecDeque<f32>,
     playing: bool,
     loud: Option<Instant>,
+    lead: usize,
+    /// When the buffer ran dry.
+    dry: Option<Instant>,
+    /// Packets since the last review, and the least that was buffered since.
+    packets: u32,
+    least: usize,
+}
+
+impl Speaker {
+    /// Finds the shortest delay that still plays without gaps.
+    fn adapt(&mut self) {
+        // Someone who stopped talking also lets the buffer run dry, but for longer than a hiccup.
+        if self
+            .dry
+            .take()
+            .is_some_and(|d| d.elapsed() < Duration::from_millis(300))
+        {
+            self.lead = (self.lead + FRAME).min(MAX_LEAD);
+            (self.packets, self.least) = (0, usize::MAX);
+        }
+        self.packets += 1;
+        if self.packets < REVIEW {
+            return;
+        }
+        // Whatever never got used only adds delay.
+        if self.least > FRAME * 2 {
+            self.buffer
+                .drain(..(self.least - FRAME).min(self.buffer.len()));
+            self.lead = (self.lead - FRAME).max(MIN_LEAD);
+        }
+        (self.packets, self.least) = (0, usize::MAX);
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +93,8 @@ pub struct Controls {
     pub talk_focused: AtomicBool,
     /// Set when a device stopped working, for example because it was unplugged.
     pub failed: AtomicBool,
+    /// Bits per second.
+    pub bitrate: AtomicU32,
     gain: AtomicF32,
     volume: AtomicF32,
     /// Loudness of the microphone after gain, 0 to 1.
@@ -121,6 +162,10 @@ impl Mixer {
                         buffer: VecDeque::new(),
                         playing: false,
                         loud: None,
+                        lead: MIN_LEAD,
+                        dry: None,
+                        packets: 0,
+                        least: usize::MAX,
                     },
                 );
             }
@@ -141,8 +186,9 @@ impl Mixer {
         }
         s.buffer.extend(&pcm[..n]);
         if s.buffer.len() > MAX_LAG {
-            s.buffer.drain(..s.buffer.len() - LEAD);
+            s.buffer.drain(..s.buffer.len() - s.lead);
         }
+        s.adapt();
     }
 
     pub fn speaking(&self, id: u32) -> bool {
@@ -167,17 +213,19 @@ impl Mixer {
         out.fill(0.0);
         for (id, s) in self.speakers.lock().unwrap().iter_mut() {
             let volume = self.volume(*id);
-            s.playing |= s.buffer.len() >= LEAD;
+            s.playing |= s.buffer.len() >= s.lead;
             if !s.playing {
                 continue;
             }
             for o in out.iter_mut() {
                 let Some(sample) = s.buffer.pop_front() else {
                     s.playing = false;
+                    s.dry = Some(Instant::now());
                     break;
                 };
                 *o += sample * volume;
             }
+            s.least = s.least.min(s.buffer.len());
         }
     }
 }
@@ -305,6 +353,18 @@ pub fn open_speakers(
     Ok(Running(Some(stream)))
 }
 
+/// Asks for blocks of 10 ms where the device allows it. Some systems default to ten times that.
+fn low_latency(config: &SupportedStreamConfig) -> StreamConfig {
+    let block = config.sample_rate() / 100;
+    let mut wanted: StreamConfig = (*config).into();
+    if let SupportedBufferSize::Range { min, max } = *config.buffer_size()
+        && (min..=max).contains(&block)
+    {
+        wanted.buffer_size = BufferSize::Fixed(block);
+    }
+    wanted
+}
+
 fn suppress_noise(state: &mut DenoiseState, frame: &mut [f32]) {
     for part in frame.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>().0 {
         // RNNoise works on samples in the 16-bit range.
@@ -330,6 +390,7 @@ where
     let mut resampler = Resampler::new(config.sample_rate() as usize, RATE);
     let mut frame = Vec::with_capacity(FRAME);
     let mut denoiser = DenoiseState::new();
+    let (mut bitrate, mut quiet) = (0, 0);
     let on_error = controls.clone().on_error();
     let on_audio = move |data: &[T], _: &_| {
         let mut input = data
@@ -348,9 +409,23 @@ where
                 .iter_mut()
                 .for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
             controls.level.set(loudness(&frame));
+            let wanted = controls.bitrate.load(Relaxed);
+            if wanted != bitrate
+                && encoder
+                    .set_bitrate(opus::Bitrate::Bits(wanted as i32))
+                    .is_ok()
+            {
+                bitrate = wanted;
+            }
+            quiet = if loudness(&frame) > SILENCE {
+                0
+            } else {
+                quiet + 1
+            };
             // On a stalled uplink drop voice instead of sending it late.
             if let Some(out) = &out
                 && !controls.silent()
+                && quiet < HOLD
                 && out.max_capacity() - out.capacity() < 50
                 && let Ok(packet) = encoder.encode_vec_float(&frame, 1000)
             {
@@ -359,7 +434,7 @@ where
             frame.clear();
         }
     };
-    Ok(device.build_input_stream(config.into(), on_audio, on_error, None)?)
+    Ok(device.build_input_stream(low_latency(&config), on_audio, on_error, None)?)
 }
 
 fn play<T: SizedSample + FromSample<f32>>(
@@ -393,7 +468,7 @@ fn play<T: SizedSample + FromSample<f32>>(
             ));
         }
     };
-    Ok(device.build_output_stream(config.into(), on_audio, on_error, None)?)
+    Ok(device.build_output_stream(low_latency(&config), on_audio, on_error, None)?)
 }
 
 #[cfg(test)]
@@ -444,6 +519,34 @@ mod tests {
     }
 
     #[test]
+    fn delay_follows_the_connection() {
+        let mixer = Mixer::default();
+        mixer.keep(&[1]);
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let packet = encoder.encode_vec_float(&[0.1; FRAME], 1000).unwrap();
+        let lead = || mixer.speakers.lock().unwrap()[&1].lead;
+        let buffered = || mixer.speakers.lock().unwrap()[&1].buffer.len();
+        let mut out = [0.0; FRAME];
+        // Two packets at a time with nothing in between: every second frame is late.
+        for _ in 0..3 {
+            mixer.push(1, &packet);
+            mixer.push(1, &packet);
+            (0..3).for_each(|_| mixer.mix(&mut out));
+        }
+        assert!(lead() > MIN_LEAD, "an unsteady connection gets more room");
+        (0..10).for_each(|_| mixer.push(1, &packet));
+        for _ in 0..REVIEW * 10 {
+            mixer.push(1, &packet);
+            mixer.mix(&mut out);
+        }
+        assert!(
+            lead() == MIN_LEAD && buffered() <= FRAME * 3,
+            "a steady one loses the delay"
+        );
+    }
+
+    #[test]
     fn mixer_plays_only_admitted_people() {
         let mixer = Mixer::default();
         mixer.keep(&[1]);
@@ -458,7 +561,7 @@ mod tests {
             mixer.push(2, &packet);
         }
         assert!(mixer.speaking(1) && !mixer.speaking(2));
-        let mut out = [0.0; LEAD];
+        let mut out = [0.0; MIN_LEAD];
         mixer.mix(&mut out);
         assert!(loudness(&out) > SPEAKING);
         mixer.set_volume(1, 0.0);

@@ -1,10 +1,10 @@
 use crate::net::{Event, Frames, Out};
 use eframe::egui::{ColorImage, Context};
-use image::{RgbaImage, imageops};
+use image::RgbaImage;
 use openh264::{
     OpenH264API,
     decoder::Decoder,
-    encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, UsageType},
+    encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, UsageType},
     formats::{RgbaSliceU8, YUVBuffer, YUVSource},
 };
 use std::{
@@ -12,115 +12,315 @@ use std::{
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
-use voicespeak::{VIDEO, VIDEO_KEY};
-use xcap::Monitor;
+use voicespeak::{MAX_MESSAGE, VIDEO, VIDEO_KEY};
+use xcap::{FrameReceiver, Monitor, VideoRecorder};
+
+pub const HEIGHTS: [u32; 8] = [144, 240, 360, 480, 720, 1080, 1440, 2160];
+pub const RATES: [u32; 5] = [15, 30, 60, 90, 120];
+
+/// New viewers wait for a key frame, so there is one this often.
+const KEY_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Quality {
-    Sharp,
-    Smooth,
+pub struct Quality {
+    /// At most this many lines. Smaller screens are not enlarged.
+    pub height: u32,
+    pub fps: u32,
+    /// Multiplies the bandwidth.
+    pub data: f32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self {
+            height: 1080,
+            fps: 30,
+            data: 1.0,
+        }
+    }
 }
 
 impl Quality {
-    fn fps(self) -> u32 {
-        if self == Self::Sharp { 15 } else { 30 }
+    /// Bits per second. Frames that follow each other faster also differ less, so the rate counts only by its root.
+    pub fn bitrate(&self, width: u32, height: u32) -> u32 {
+        let pixels = (width * height) as f32;
+        let bits = pixels * 1.45 * (self.fps as f32 / 15.0).sqrt() * self.data;
+        bits.clamp(150_000.0, 60_000_000.0) as u32
     }
-    fn max_width(self) -> u32 {
-        if self == Self::Sharp { 1920 } else { 1280 }
-    }
+}
+
+/// What was sent so far, for showing the real speed.
+#[derive(Default)]
+struct Sent {
+    frames: AtomicU32,
+    bytes: AtomicUsize,
+    height: AtomicU32,
 }
 
 /// Sends one monitor until dropped.
-pub struct Share(Arc<AtomicBool>);
+pub struct Share {
+    pub monitor: u32,
+    stop: Arc<AtomicBool>,
+    sent: Arc<Sent>,
+    since: Instant,
+    speed: String,
+}
 
 impl Drop for Share {
     fn drop(&mut self) {
-        self.0.store(true, Relaxed);
+        self.stop.store(true, Relaxed);
     }
 }
 
-pub fn share(
-    monitor: u32,
-    quality: Quality,
-    out: Out,
-    events: mpsc::Sender<Event>,
-    ctx: Context,
-) -> Share {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    thread::spawn(move || {
-        if let Err(e) = capture(monitor, quality, &out, &stopped)
-            && !stopped.load(Relaxed)
-        {
-            let _ = events.send(Event::ShareFailed(format!("Screen share failed: {e}")));
-            ctx.request_repaint();
+impl Share {
+    pub fn start(
+        monitor: u32,
+        quality: Quality,
+        video: Out,
+        events: mpsc::Sender<Event>,
+        ctx: Context,
+    ) -> Self {
+        let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Sent::default()));
+        let (stopped, counters) = (stop.clone(), sent.clone());
+        thread::spawn(move || {
+            if let Err(e) = capture(monitor, quality, video, &counters, &stopped)
+                && !stopped.load(Relaxed)
+            {
+                let _ = events.send(Event::ShareFailed(format!("Screen share failed: {e}")));
+                ctx.request_repaint();
+            }
+        });
+        Self {
+            monitor,
+            stop,
+            sent,
+            since: Instant::now(),
+            speed: "Starting".into(),
+        }
+    }
+
+    /// The speed over the last second or so, for example "1080p, 58 fps, 4.1 Mbit/s".
+    pub fn speed(&mut self) -> &str {
+        let passed = self.since.elapsed().as_secs_f32();
+        if passed > 1.0 {
+            let frames = self.sent.frames.swap(0, Relaxed) as f32 / passed;
+            let bits = self.sent.bytes.swap(0, Relaxed) as f32 * 8.0 / passed / 1e6;
+            let height = self.sent.height.load(Relaxed);
+            self.speed = format!("{height}p, {frames:.0} fps, {bits:.1} Mbit/s");
+            self.since = Instant::now();
+        }
+        &self.speed
+    }
+}
+
+/// Where frames come from.
+enum Source {
+    Stream(VideoRecorder, FrameReceiver),
+    // xcap streams X11 as fast as it can whatever the wanted rate, so take single pictures there.
+    Poll(Monitor),
+}
+
+impl Source {
+    fn open(monitor: Monitor) -> Result<Self, Box<dyn Error>> {
+        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Ok(Self::Poll(monitor));
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let (recorder, frames) = monitor.video_recorder_with_native_fps(Default::default())?;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let (recorder, frames) = monitor.video_recorder()?;
+        recorder.start()?;
+        Ok(Self::Stream(recorder, frames))
+    }
+
+    /// The newest picture, or `None` if there was no new one for a while.
+    fn next(&self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
+        let (_, frames) = match self {
+            Self::Poll(monitor) => return Ok(Some(monitor.capture_image()?)),
+            Self::Stream(recorder, frames) => (recorder, frames),
+        };
+        let mut frame = match frames.recv_timeout(Duration::from_millis(200)) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err("the screen is gone".into()),
+        };
+        while let Ok(newer) = frames.try_recv() {
+            frame = newer;
+        }
+        Ok(RgbaImage::from_raw(frame.width, frame.height, frame.raw))
+    }
+}
+
+/// The size that keeps the shape, has at most `max_height` lines, and is even as H.264 needs.
+fn fit((w, h): (u32, u32), max_height: u32) -> (u32, u32) {
+    let height = h.min(max_height);
+    (
+        (w as u64 * height as u64 / h as u64) as u32 & !1,
+        height & !1,
+    )
+}
+
+/// Averages the pixels that fall together. Shrinking a 4K screen on one thread would take too long for 60 fps.
+fn shrink(image: &RgbaImage, (tw, th): (u32, u32)) -> Vec<u8> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let (tw, th) = (tw as usize, th as usize);
+    let source: &[u8] = image;
+    let mut out = vec![255; tw * th * 4];
+    let threads = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let rows = th.div_ceil(threads);
+    let columns: Vec<_> = (0..tw)
+        .map(|x| (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1)))
+        .collect();
+    thread::scope(|scope| {
+        for (part, out) in out.chunks_mut(rows * tw * 4).enumerate() {
+            let columns = &columns;
+            scope.spawn(move || {
+                for (y, out) in out.chunks_mut(tw * 4).enumerate() {
+                    let y = part * rows + y;
+                    let lines = y * h / th..((y + 1) * h / th).max(y * h / th + 1);
+                    for (&(from, to), out) in columns.iter().zip(out.as_chunks_mut::<4>().0) {
+                        let mut sum = [0u32; 3];
+                        for line in lines.clone() {
+                            for p in source[(line * w + from) * 4..(line * w + to) * 4]
+                                .as_chunks::<4>()
+                                .0
+                            {
+                                (0..3).for_each(|c| sum[c] += p[c] as u32);
+                            }
+                        }
+                        let count = (lines.len() * (to - from)) as u32;
+                        (0..3).for_each(|c| out[c] = (sum[c] / count) as u8);
+                    }
+                }
+            });
         }
     });
-    Share(stop)
+    out
 }
 
-fn encoder(fps: u32) -> Result<Encoder, openh264::Error> {
-    let config = EncoderConfig::new()
-        .usage_type(UsageType::ScreenContentRealTime)
-        // Unsupported for screen content.
-        .adaptive_quantization(false)
-        .background_detection(false)
-        .bitrate(BitRate::from_bps(3_000_000))
-        .max_frame_rate(FrameRate::from_hz(fps as f32))
-        // New viewers wait for a key frame, so send one every 2 s.
-        .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2));
-    Encoder::with_api_config(OpenH264API::from_source(), config)
+fn to_yuv(image: &RgbaImage, max_height: u32) -> YUVBuffer {
+    let size = fit(image.dimensions(), max_height);
+    let shrunk = (size != image.dimensions()).then(|| shrink(image, size));
+    let pixels = shrunk.as_deref().unwrap_or(image);
+    YUVBuffer::from_rgba8_source(RgbaSliceU8::new(pixels, (size.0 as usize, size.1 as usize)))
 }
 
-/// Shrinks to `max_width` and to the even size H.264 needs.
-fn fit(image: RgbaImage, max_width: u32) -> RgbaImage {
-    let (w, h) = image.dimensions();
-    let width = w.min(max_width);
-    let (tw, th) = (width & !1, (h as u64 * width as u64 / w as u64) as u32 & !1);
-    if (tw, th) == (w, h) {
-        image
-    } else {
-        imageops::thumbnail(&image, tw, th)
-    }
-}
-
-fn capture(id: u32, quality: Quality, out: &Out, stop: &AtomicBool) -> Result<(), Box<dyn Error>> {
+/// Captures and shrinks on this thread, and encodes on another, so that both can take a whole frame's time.
+fn capture(
+    id: u32,
+    quality: Quality,
+    video: Out,
+    sent: &Arc<Sent>,
+    stop: &AtomicBool,
+) -> Result<(), Box<dyn Error>> {
     let monitor = Monitor::all()?
         .into_iter()
         .find(|m| m.id().is_ok_and(|i| i == id))
         .ok_or("screen is gone")?;
-    let mut encoder = encoder(quality.fps())?;
+    let source = Source::open(monitor)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let counters = sent.clone();
+    let encoding =
+        thread::spawn(move || encode(&rx, quality, &video, &counters).map_err(|e| e.to_string()));
+
+    let period = Duration::from_secs_f64(1.0 / quality.fps as f64);
+    let mut due = Instant::now();
+    let mut last = RgbaImage::default();
     while !stop.load(Relaxed) {
-        let start = Instant::now();
-        // Skipping before encoding keeps the stream decodable on a slow uplink.
-        if out.max_capacity() - out.capacity() < 5 {
-            let image = fit(monitor.capture_image()?, quality.max_width());
-            let size = (image.width() as usize, image.height() as usize);
-            let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, size));
-            let encoded = encoder.encode(&yuv)?;
-            let kind = if encoded.frame_type() == FrameType::IDR {
-                VIDEO_KEY
-            } else {
-                VIDEO
-            };
-            let mut data = vec![kind];
-            encoded.write_vec(&mut data);
-            if data.len() > 1 && !stop.load(Relaxed) {
-                let _ = out.try_send(Message::binary(data));
-            }
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        due = Instant::now().max(due + period);
+        let Some(image) = source.next()? else {
+            continue;
+        };
+        // A still screen costs almost nothing this way.
+        if image == last {
+            continue;
         }
-        thread::sleep(
-            Duration::from_secs_f64(1.0 / quality.fps() as f64).saturating_sub(start.elapsed()),
-        );
+        if tx.send(to_yuv(&image, quality.height)).is_err() {
+            break;
+        }
+        last = image;
     }
-    Ok(())
+    if let Source::Stream(recorder, _) = &source {
+        let _ = recorder.stop();
+    }
+    drop(tx);
+    Ok(encoding.join().map_err(|_| "the encoder crashed")??)
+}
+
+fn encoder(quality: &Quality, (width, height): (usize, usize)) -> Result<Encoder, openh264::Error> {
+    let config = EncoderConfig::new()
+        .usage_type(UsageType::ScreenContentRealTime)
+        .complexity(Complexity::Low)
+        // Unsupported for screen content.
+        .adaptive_quantization(false)
+        .background_detection(false)
+        .bitrate(BitRate::from_bps(
+            quality.bitrate(width as u32, height as u32),
+        ))
+        .max_frame_rate(FrameRate::from_hz(quality.fps as f32));
+    Encoder::with_api_config(OpenH264API::from_source(), config)
+}
+
+fn encode(
+    frames: &mpsc::Receiver<YUVBuffer>,
+    quality: Quality,
+    video: &Out,
+    sent: &Sent,
+) -> Result<(), Box<dyn Error>> {
+    let mut current: Option<(Encoder, YUVBuffer)> = None;
+    let mut key_at = Instant::now();
+    loop {
+        match frames.recv_timeout(Duration::from_millis(100)) {
+            Ok(yuv) => {
+                let encoder = match current.take() {
+                    Some((encoder, old)) if old.dimensions() == yuv.dimensions() => encoder,
+                    _ => encoder(&quality, yuv.dimensions())?,
+                };
+                current = Some((encoder, yuv));
+            }
+            // Nothing moves, but new viewers still need a picture.
+            Err(RecvTimeoutError::Timeout) if key_at.elapsed() >= KEY_EVERY => {}
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        let Some((encoder, yuv)) = &mut current else {
+            continue;
+        };
+        // Skipping before encoding keeps the stream decodable on a slow uplink.
+        if video.max_capacity() - video.capacity() >= 5 {
+            continue;
+        }
+        if key_at.elapsed() >= KEY_EVERY {
+            encoder.force_intra_frame();
+        }
+        let encoded = encoder.encode(yuv)?;
+        let key = encoded.frame_type() == FrameType::IDR;
+        let mut data = vec![if key { VIDEO_KEY } else { VIDEO }];
+        encoded.write_vec(&mut data);
+        // The encoder skips frames to keep its bitrate, and the server refuses enormous ones.
+        if data.len() == 1 {
+            continue;
+        }
+        if data.len() > MAX_MESSAGE {
+            encoder.force_intra_frame();
+            continue;
+        }
+        if key {
+            key_at = Instant::now();
+        }
+        sent.frames.fetch_add(1, Relaxed);
+        sent.bytes.fetch_add(data.len(), Relaxed);
+        sent.height.store(yuv.dimensions().1 as u32, Relaxed);
+        let _ = video.try_send(Message::binary(data));
+    }
 }
 
 enum Job {
@@ -129,7 +329,7 @@ enum Job {
 }
 
 /// Handle to the thread that decodes other people's screens. Dropping it ends the thread.
-pub struct VideoIn(mpsc::Sender<Job>, Arc<std::sync::atomic::AtomicUsize>);
+pub struct VideoIn(mpsc::Sender<Job>, Arc<AtomicUsize>);
 
 impl VideoIn {
     /// Drops the screens of everyone else, and admits only these people.
@@ -145,7 +345,7 @@ impl VideoIn {
 
 pub fn decoder(frames: Frames, ctx: Context) -> VideoIn {
     let (tx, rx) = mpsc::channel();
-    let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backlog = Arc::new(AtomicUsize::new(0));
     let queued = backlog.clone();
     thread::spawn(move || {
         // `None` means wait for a key frame.
@@ -197,27 +397,37 @@ mod tests {
 
     #[test]
     fn screen_survives_the_codec() {
-        let image = fit(
-            RgbaImage::from_pixel(2561, 1441, image::Rgba([200, 40, 40, 255])),
-            1920,
-        );
-        assert_eq!(image.dimensions(), (1920, 1080));
-        let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, (1920, 1080)));
-        let mut encoder = encoder(15).unwrap();
-        let mut decoder = Decoder::new().unwrap();
-        let (mut keys, mut shown) = (0, None);
-        for _ in 0..31 {
-            let encoded = encoder.encode(&yuv).unwrap();
-            keys += (encoded.frame_type() == FrameType::IDR) as u32;
-            shown = decode(&mut decoder, &encoded.to_vec()).or(shown);
+        let image = RgbaImage::from_fn(2561, 1441, |x, _| {
+            image::Rgba(if x < 1280 {
+                [200, 40, 40, 255]
+            } else {
+                [20, 90, 200, 255]
+            })
+        });
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..3 {
+            tx.send(to_yuv(&image, 1080)).unwrap();
         }
-        assert_eq!(keys, 2, "a key frame every 2 s");
+        drop(tx);
+        let (out, mut sent) = tokio::sync::mpsc::channel(9);
+        encode(&rx, Quality::default(), &out, &Sent::default()).unwrap();
+        let mut decoder = Decoder::new().unwrap();
+        let mut shown = None;
+        let mut kinds = vec![];
+        while let Ok(message) = sent.try_recv() {
+            let data = message.into_data();
+            kinds.push(data[0]);
+            shown = decode(&mut decoder, &data[1..]).or(shown);
+        }
+        assert_eq!(kinds[0], VIDEO_KEY, "viewers can start at once");
         let shown = shown.unwrap();
-        assert_eq!(shown.size, [1920, 1080]);
-        let [r, g, b, _] = shown.pixels[1000].to_array();
-        assert!(
-            r.abs_diff(200) < 12 && g.abs_diff(40) < 12 && b.abs_diff(40) < 12,
-            "{r} {g} {b}"
-        );
+        assert_eq!(shown.size, [1918, 1080]);
+        for (x, wanted) in [(100, [200, 40, 40]), (1800, [20, 90, 200])] {
+            let pixel = shown.pixels[1918 * 500 + x].to_array();
+            assert!(
+                (0..3).all(|c| pixel[c].abs_diff(wanted[c]) < 12),
+                "{pixel:?} at {x}"
+            );
+        }
     }
 }

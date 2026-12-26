@@ -1,6 +1,9 @@
 //! Wire format shared by the app and the server.
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "server")]
+pub mod server;
+
 /// Media travels as binary frames: `[kind][payload]` to the server, `[kind][sender id, u32 LE][payload]` from it.
 pub const VOICE: u8 = 0;
 pub const VIDEO: u8 = 1;
@@ -13,7 +16,9 @@ pub const MIN_PASSWORD: usize = 8;
 pub const MAX_FILE: usize = 10 * 1024 * 1024;
 /// What people can react with. Messages refer to these by position.
 pub const REACTIONS: [&str; 6] = ["👍", "❤", "😂", "🎉", "😮", "👀"];
-pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// Fits a key frame of a 4K screen.
+pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+pub const MAX_AVATAR: usize = 512 * 1024;
 /// Messages sent at once when a conversation is opened, searched or scrolled back.
 pub const PAGE: usize = 50;
 
@@ -44,6 +49,14 @@ pub enum ClientMsg {
         password: String,
         invite: String,
     },
+    /// Logs in with the `login` token of an earlier `Welcome`.
+    Resume {
+        token: String,
+    },
+    /// Makes that token useless.
+    LogOut {
+        token: String,
+    },
     Rename {
         name: String,
     },
@@ -51,6 +64,15 @@ pub enum ClientMsg {
         old: String,
         new: String,
     },
+    /// Uses an uploaded picture, or none.
+    SetAvatar {
+        file: Option<String>,
+    },
+    RenameServer {
+        name: String,
+    },
+    /// Replaces the invite code, so that the old one stops working.
+    NewInvite,
     /// `file` is the id that uploading it returned.
     Chat {
         place: Place,
@@ -116,14 +138,18 @@ pub enum ClientMsg {
 
 #[derive(Serialize, Deserialize)]
 pub enum ServerMsg {
-    /// `token` authorizes file transfers. `dms` are the people this account has written with.
+    /// `token` authorizes file transfers. `login` is there after a login with a password, and lets the app come back
+    /// without one. `dms` are the people this account has written with.
     Welcome {
         id: u32,
         token: String,
+        login: Option<String>,
+        server: Server,
         rooms: Vec<Room>,
         dms: Vec<u32>,
         unread: Vec<(Place, u32)>,
     },
+    Server(Server),
     Rooms(Vec<Room>),
     /// Every account, online or not.
     People(Vec<Person>),
@@ -146,6 +172,13 @@ pub enum ServerMsg {
     Notice(String),
     /// The connection ends after this.
     Error(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Server {
+    pub name: String,
+    /// Lets people create an account.
+    pub invite: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,6 +221,8 @@ pub struct Person {
     pub id: u32,
     pub name: String,
     pub role: Role,
+    /// File id of the profile picture.
+    pub avatar: Option<String>,
     pub online: bool,
     pub banned: bool,
     pub voice: Option<u32>,
