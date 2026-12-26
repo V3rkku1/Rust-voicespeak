@@ -1,19 +1,30 @@
 # Voicespeak
 
-Self-hosted group chat in Rust: text messages, voice and screen share, used from the browser.
+Self-hosted group chat as a native desktop app in Rust: text rooms, voice and screen share.
 
-    PASSWORD=choose-a-long-one cargo run --release
+Start the server, then the app, each in its own terminal:
 
-Open http://127.0.0.1:3000. Set `ADDR` (for example `0.0.0.0:3000`) to listen elsewhere.
+    PASSWORD=choose-a-long-one cargo run --release --bin voicespeak-server
+    cargo run --release
 
-Browsers allow microphone and screen capture only on `localhost` or HTTPS. To let others join,
-put an HTTPS reverse proxy that keeps the `Host` header in front, for example
-`caddy reverse-proxy --from chat.example.com --to 127.0.0.1:3000`.
+The first build takes several minutes. It compiles the Opus and H.264 codecs, so it needs a C/C++ compiler and CMake.
+On Debian or Ubuntu:
+
+    sudo apt install build-essential cmake clang pkg-config libasound2-dev libpipewire-0.3-dev \
+      libwayland-dev libegl-dev libgbm-dev libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
+      libxkbcommon-x11-0 libdbus-1-dev
+
+## Letting others join
+
+The server listens on `127.0.0.1:3000`. Set `ADDR` (for example `0.0.0.0:3000`) to listen elsewhere.
+Plain connections are not encrypted, so over the internet put an HTTPS reverse proxy in front, for example
+`caddy reverse-proxy --from chat.example.com --to 127.0.0.1:3000`, and enter `wss://chat.example.com` in the app.
 
 ## Limits
 
+- Use headphones: there is no echo cancellation.
+- Screen share has no sound, runs at up to 15 frames per second and is scaled down to 1920 pixels wide.
+- Everything passes through the server, which can therefore see and hear it. Each shared screen uses about
+  3 Mbit/s of server upload per viewer.
 - Message history is the last 200 per room, in memory. A restart clears it.
-- Voice and screens go directly between browsers, so people in voice can see each other's IP address.
-  Comfortable up to about 6 people per room.
-- No TURN server: people behind strict NATs may not connect to each other.
-- Rooms are the `ROOMS` list in `src/main.rs` and the matching buttons in `src/index.html`.
+- Rooms are the `ROOMS` list in `src/bin/voicespeak-server.rs`.
