@@ -1,6 +1,7 @@
 #!/bin/bash
 # Installs Voicespeak's server on Ubuntu 22.04 or newer and prints the invite link. It then updates itself every
-# night, to the newest release or, without any release, to the newest code. Running it again updates at once.
+# night to the newest full release, never to a pre-release. Running it again updates at once. Without any full release
+# that takes the newest code, and the nightly update does nothing.
 #   curl -fsSL https://raw.githubusercontent.com/V3rkku1/Rust-voicespeak/HEAD/setup.sh | sudo bash
 # ADDRESS can name the public IP address, and REPO another place to get the code from.
 set -euo pipefail
@@ -15,6 +16,19 @@ answers() {
         case $code in 000 | 502) sleep 1 ;; *) return 0 ;; esac
     done
     return 1
+}
+
+# The tag of the newest full release, or nothing if there is none. The apps ask the same.
+full_release() {
+    local answer code
+    answer=$(curl -sS -m 30 -w '\n%{http_code}' "$(git remote get-url origin |
+        sed 's|^https://github.com/|https://api.github.com/repos/|')/releases/latest") || return
+    code=${answer##*$'\n'}
+    case $code in
+    200) grep -o '"tag_name": *"[^"]*"' <<<"$answer" | cut -d'"' -f4 ;;
+    404) ;;
+    *) echo "GitHub answered $code" >&2 && return 1 ;;
+    esac
 }
 
 # Swaps the containers, and goes back to the previous version with its database if the new one does not start.
@@ -104,7 +118,11 @@ main() {
     cd "$dir"
     # The apps update to releases too, so both keep understanding each other.
     local release
-    release=$(git ls-remote --tags --refs --sort=-v:refname origin 'v*' | sed -n '1s|.*/||p')
+    release=$(full_release)
+    if [ -z "$release" ] && [ -n "${UPDATE:-}" ]; then
+        echo "There is no full release yet"
+        return
+    fi
     git fetch -q --depth 1 origin "${release:-HEAD}"
     git checkout -q --detach FETCH_HEAD
 
