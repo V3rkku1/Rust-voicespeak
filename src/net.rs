@@ -14,6 +14,8 @@ use tokio_tungstenite::{
 };
 use voicespeak::*;
 
+// Few of these exist at a time, so their size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Msg(ServerMsg),
     ShareFailed(String),

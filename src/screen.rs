@@ -22,8 +22,20 @@ use tokio_tungstenite::tungstenite::Message;
 use voicespeak::{VIDEO, VIDEO_KEY};
 use xcap::Monitor;
 
-const FPS: u32 = 15;
-const MAX_WIDTH: u32 = 1920;
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Quality {
+    Sharp,
+    Smooth,
+}
+
+impl Quality {
+    fn fps(self) -> u32 {
+        if self == Self::Sharp { 15 } else { 30 }
+    }
+    fn max_width(self) -> u32 {
+        if self == Self::Sharp { 1920 } else { 1280 }
+    }
+}
 
 /// Sends one monitor until dropped.
 pub struct Share(Arc<AtomicBool>);
@@ -34,11 +46,11 @@ impl Drop for Share {
     }
 }
 
-pub fn share(monitor: u32, out: Out, events: mpsc::Sender<Event>, ctx: Context) -> Share {
+pub fn share(monitor: u32, quality: Quality, out: Out, events: mpsc::Sender<Event>, ctx: Context) -> Share {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     thread::spawn(move || {
-        if let Err(e) = capture(monitor, &out, &stopped)
+        if let Err(e) = capture(monitor, quality, &out, &stopped)
             && !stopped.load(Relaxed)
         {
             let _ = events.send(Event::ShareFailed(format!("Screen share failed: {e}")));
@@ -48,35 +60,35 @@ pub fn share(monitor: u32, out: Out, events: mpsc::Sender<Event>, ctx: Context) 
     Share(stop)
 }
 
-fn encoder() -> Result<Encoder, openh264::Error> {
+fn encoder(fps: u32) -> Result<Encoder, openh264::Error> {
     let config = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)
         // Unsupported for screen content.
         .adaptive_quantization(false)
         .background_detection(false)
         .bitrate(BitRate::from_bps(3_000_000))
-        .max_frame_rate(FrameRate::from_hz(FPS as f32))
+        .max_frame_rate(FrameRate::from_hz(fps as f32))
         // New viewers wait for a key frame, so send one every 2 s.
-        .intra_frame_period(IntraFramePeriod::from_num_frames(FPS * 2));
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2));
     Encoder::with_api_config(OpenH264API::from_source(), config)
 }
 
-/// Shrinks to `MAX_WIDTH` and to the even size H.264 needs.
-fn fit(image: RgbaImage) -> RgbaImage {
+/// Shrinks to `max_width` and to the even size H.264 needs.
+fn fit(image: RgbaImage, max_width: u32) -> RgbaImage {
     let (w, h) = image.dimensions();
-    let width = w.min(MAX_WIDTH);
+    let width = w.min(max_width);
     let (tw, th) = (width & !1, (h as u64 * width as u64 / w as u64) as u32 & !1);
     if (tw, th) == (w, h) { image } else { imageops::thumbnail(&image, tw, th) }
 }
 
-fn capture(id: u32, out: &Out, stop: &AtomicBool) -> Result<(), Box<dyn Error>> {
+fn capture(id: u32, quality: Quality, out: &Out, stop: &AtomicBool) -> Result<(), Box<dyn Error>> {
     let monitor = Monitor::all()?.into_iter().find(|m| m.id().is_ok_and(|i| i == id)).ok_or("screen is gone")?;
-    let mut encoder = encoder()?;
+    let mut encoder = encoder(quality.fps())?;
     while !stop.load(Relaxed) {
         let start = Instant::now();
         // Skipping before encoding keeps the stream decodable on a slow uplink.
         if out.max_capacity() - out.capacity() < 5 {
-            let image = fit(monitor.capture_image()?);
+            let image = fit(monitor.capture_image()?, quality.max_width());
             let size = (image.width() as usize, image.height() as usize);
             let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, size));
             let encoded = encoder.encode(&yuv)?;
@@ -87,7 +99,7 @@ fn capture(id: u32, out: &Out, stop: &AtomicBool) -> Result<(), Box<dyn Error>> 
                 let _ = out.try_send(Message::binary(data));
             }
         }
-        thread::sleep(Duration::from_secs_f64(1.0 / FPS as f64).saturating_sub(start.elapsed()));
+        thread::sleep(Duration::from_secs_f64(1.0 / quality.fps() as f64).saturating_sub(start.elapsed()));
     }
     Ok(())
 }
@@ -164,13 +176,13 @@ mod tests {
 
     #[test]
     fn screen_survives_the_codec() {
-        let image = fit(RgbaImage::from_pixel(2561, 1441, image::Rgba([200, 40, 40, 255])));
+        let image = fit(RgbaImage::from_pixel(2561, 1441, image::Rgba([200, 40, 40, 255])), 1920);
         assert_eq!(image.dimensions(), (1920, 1080));
         let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(&image, (1920, 1080)));
-        let mut encoder = encoder().unwrap();
+        let mut encoder = encoder(15).unwrap();
         let mut decoder = Decoder::new().unwrap();
         let (mut keys, mut shown) = (0, None);
-        for _ in 0..FPS * 2 + 1 {
+        for _ in 0..31 {
             let encoded = encoder.encode(&yuv).unwrap();
             keys += (encoded.frame_type() == FrameType::IDR) as u32;
             shown = decode(&mut decoder, &encoded.to_vec()).or(shown);

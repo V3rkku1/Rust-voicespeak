@@ -1,15 +1,16 @@
 [package]
 name = "voicespeak"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 default-run = "voicespeak"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 cpal = "0.18"
-eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false }
+nnnoiseless = { version = "0.5", default-features = false }
 openh264 = "0.9"
 opus = "0.4"
 # Only here to pick the TLS crypto backend that tokio-tungstenite uses.

@@ -24,6 +24,7 @@ use tokio::{
 use voicespeak::*;
 
 const ROOMS: [&str; 3] = ["lobby", "games", "music"];
+const VOICE_ROOMS: [&str; 3] = ["lounge", "game night", "focus"];
 // shortcut: history lives in memory and is lost on restart, add SQLite when it must survive.
 const HISTORY: usize = 200;
 const QUEUE: usize = 256;
@@ -38,12 +39,23 @@ struct Client {
 #[derive(Default)]
 struct Hub {
     next_id: u32,
+    next_chat: u64,
     clients: Vec<Client>,
     history: [VecDeque<Chat>; ROOMS.len()],
 }
 
 fn encode(msg: &ServerMsg) -> Message {
     Message::Text(serde_json::to_string(msg).expect("plain data serializes").into())
+}
+
+fn clean_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    (1..=MAX_NAME).contains(&name.chars().count()).then(|| name.into())
+}
+
+fn clean_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    (1..=MAX_TEXT).contains(&text.chars().count()).then(|| text.into())
 }
 
 impl Hub {
@@ -59,17 +71,15 @@ impl Hub {
     }
 
     fn join(&mut self, name: &str) -> Option<(u32, Receiver<Message>)> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME {
-            return None;
-        }
+        let name = clean_name(name)?;
         let (tx, rx) = channel(QUEUE);
         self.next_id += 1;
         let id = self.next_id;
         let rooms = ROOMS.map(String::from).to_vec();
+        let voice_rooms = VOICE_ROOMS.map(String::from).to_vec();
         let history = self.history.iter().flatten().cloned().collect();
-        tx.try_send(encode(&ServerMsg::Welcome { id, rooms, history })).ok()?;
-        let person = Person { id, name: name.into(), voice: None, sharing: false };
+        tx.try_send(encode(&ServerMsg::Welcome { id, rooms, voice_rooms, history })).ok()?;
+        let person = Person { id, name, voice: None, sharing: false, muted: false, deaf: false };
         self.clients.push(Client { person, tx, synced: HashSet::new() });
         self.broadcast_people();
         Some((id, rx))
@@ -80,16 +90,33 @@ impl Hub {
         self.broadcast_people();
     }
 
+    fn find_chat(&mut self, id: u64) -> Option<&mut Chat> {
+        self.history.iter_mut().flatten().find(|c| c.id == id)
+    }
+
     fn handle(&mut self, id: u32, msg: ClientMsg) {
         let Some(me) = self.clients.iter_mut().find(|c| c.person.id == id) else { return };
         match msg {
-            ClientMsg::Chat { room, text } => {
-                let text = text.trim();
-                if room >= ROOMS.len() || text.is_empty() || text.chars().count() > MAX_TEXT {
-                    return;
-                }
+            ClientMsg::Rename { name } => {
+                let Some(name) = clean_name(&name) else { return };
+                me.person.name = name;
+                self.broadcast_people();
+            }
+            ClientMsg::Chat { room, text, reply } => {
+                let Some(text) = clean_text(&text).filter(|_| room < ROOMS.len()) else { return };
                 let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                let chat = Chat { room, name: me.person.name.clone(), text: text.into(), time };
+                self.next_chat += 1;
+                let chat = Chat {
+                    id: self.next_chat,
+                    room,
+                    author: id,
+                    name: me.person.name.clone(),
+                    text,
+                    time,
+                    edited: false,
+                    reply,
+                    reactions: Default::default(),
+                };
                 self.broadcast(&ServerMsg::Chat(chat.clone()));
                 let history = &mut self.history[room];
                 history.push_back(chat);
@@ -97,8 +124,38 @@ impl Hub {
                     history.pop_front();
                 }
             }
+            ClientMsg::Edit { id: chat, text } => {
+                let Some(text) = clean_text(&text) else { return };
+                let Some(chat) = self.find_chat(chat).filter(|c| c.author == id) else { return };
+                chat.text = text;
+                chat.edited = true;
+                let chat = chat.clone();
+                self.broadcast(&ServerMsg::Update(chat));
+            }
+            ClientMsg::Delete { id: chat } => {
+                if self.find_chat(chat).is_none_or(|c| c.author != id) {
+                    return;
+                }
+                self.history.iter_mut().for_each(|h| h.retain(|c| c.id != chat));
+                self.broadcast(&ServerMsg::Deleted(chat));
+            }
+            ClientMsg::React { id: chat, reaction } => {
+                let Some(chat) = self.find_chat(chat) else { return };
+                let Some(who) = chat.reactions.get_mut(reaction) else { return };
+                match who.iter().position(|w| *w == id) {
+                    Some(i) => drop(who.remove(i)),
+                    None => who.push(id),
+                }
+                let chat = chat.clone();
+                self.broadcast(&ServerMsg::Update(chat));
+            }
+            ClientMsg::Typing { room } => self.broadcast(&ServerMsg::Typing { id, room }),
+            ClientMsg::Mic { muted, deaf } => {
+                (me.person.muted, me.person.deaf) = (muted, deaf);
+                self.broadcast_people();
+            }
             ClientMsg::Voice { room } => {
-                me.person.voice = room.filter(|r| *r < ROOMS.len());
+                me.person.voice = room.filter(|r| *r < VOICE_ROOMS.len());
                 me.person.sharing = false;
                 me.synced.clear();
                 self.broadcast_people();
@@ -227,17 +284,41 @@ mod tests {
         assert!(hub.join("  ").is_none());
         let (a, mut arx) = hub.join("ann").unwrap();
         drain(&mut arx);
-        hub.handle(a, ClientMsg::Chat { room: 9, text: "no such room".into() });
-        hub.handle(a, ClientMsg::Chat { room: 1, text: "x".repeat(MAX_TEXT + 1) });
-        hub.handle(a, ClientMsg::Chat { room: 1, text: " hi ".into() });
+        hub.handle(a, ClientMsg::Chat { room: 9, text: "no such room".into(), reply: None });
+        hub.handle(a, ClientMsg::Chat { room: 1, text: "x".repeat(MAX_TEXT + 1), reply: None });
+        hub.handle(a, ClientMsg::Chat { room: 1, text: " hi ".into(), reply: None });
         assert!(matches!(text(&mut arx), ServerMsg::Chat(c) if c.text == "hi" && c.room == 1 && c.name == "ann"));
         let (_, mut brx) = hub.join("bob").unwrap();
         assert!(matches!(text(&mut brx), ServerMsg::Welcome { history, .. } if history.len() == 1));
         for _ in 0..QUEUE + HISTORY {
-            hub.handle(a, ClientMsg::Chat { room: 0, text: "spam".into() });
+            hub.handle(a, ClientMsg::Chat { room: 0, text: "spam".into(), reply: None });
         }
         assert!(hub.clients.is_empty(), "clients that never read are dropped");
         assert!(hub.history[0].len() <= HISTORY);
+    }
+
+    #[test]
+    fn only_the_author_changes_a_message() {
+        let mut hub = Hub::default();
+        let (a, _arx) = hub.join("ann").unwrap();
+        let (b, mut brx) = hub.join("bob").unwrap();
+        hub.handle(a, ClientMsg::Chat { room: 0, text: "one".into(), reply: None });
+        drain(&mut brx);
+
+        hub.handle(b, ClientMsg::Edit { id: 1, text: "hacked".into() });
+        hub.handle(b, ClientMsg::Delete { id: 1 });
+        hub.handle(b, ClientMsg::React { id: 1, reaction: 99 });
+        assert!(brx.try_recv().is_err());
+
+        hub.handle(b, ClientMsg::React { id: 1, reaction: 0 });
+        assert!(matches!(text(&mut brx), ServerMsg::Update(c) if c.reactions[0] == [b]));
+        hub.handle(b, ClientMsg::React { id: 1, reaction: 0 });
+        assert!(matches!(text(&mut brx), ServerMsg::Update(c) if c.reactions[0].is_empty()));
+        hub.handle(a, ClientMsg::Edit { id: 1, text: "two".into() });
+        assert!(matches!(text(&mut brx), ServerMsg::Update(c) if c.text == "two" && c.edited));
+        hub.handle(a, ClientMsg::Delete { id: 1 });
+        assert!(matches!(text(&mut brx), ServerMsg::Deleted(1)));
+        assert!(hub.history[0].is_empty());
     }
 
     #[test]

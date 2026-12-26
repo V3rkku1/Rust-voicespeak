@@ -1,6 +1,11 @@
 # Voicespeak
 
-Self-hosted group chat as a native desktop app in Rust: text rooms, voice and screen share.
+Self-hosted group chat as a native desktop app in Rust.
+
+- Text rooms with replies, reactions, editing, deleting, search, unread counts and typing notices
+- Voice rooms with mute, deafen, noise suppression and a volume for each person
+- Screen share, several at once
+- Settings for audio devices, volumes, screen quality, theme, accent and size, kept between runs
 
 Start the server, then the app, each in its own terminal:
 
@@ -23,8 +28,10 @@ Plain connections are not encrypted, so over the internet put an HTTPS reverse p
 ## Limits
 
 - Use headphones: there is no echo cancellation.
-- Screen share has no sound, runs at up to 15 frames per second and is scaled down to 1920 pixels wide.
+- Screen share has no sound. It is up to 1920 pixels wide at 15 frames per second, or 1280 at 30.
 - Everything passes through the server, which can therefore see and hear it. Each shared screen uses about
   3 Mbit/s of server upload per viewer.
 - Message history is the last 200 per room, in memory. A restart clears it.
-- Rooms are the `ROOMS` list in `src/bin/voicespeak-server.rs`.
+- There are no accounts: anyone with the password can use any name, and after reconnecting you can no longer
+  edit or delete your earlier messages.
+- Rooms are the `ROOMS` and `VOICE_ROOMS` lists in `src/bin/voicespeak-server.rs`.

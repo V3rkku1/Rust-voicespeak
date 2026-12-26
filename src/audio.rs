@@ -1,13 +1,14 @@
 use crate::net::Out;
 use cpal::{
-    FromSample, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
+    ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use nnnoiseless::DenoiseState;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -28,18 +29,72 @@ struct Speaker {
     loud: Option<Instant>,
 }
 
+#[derive(Default)]
+struct AtomicF32(AtomicU32);
+
+impl AtomicF32 {
+    fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Relaxed))
+    }
+    fn set(&self, value: f32) {
+        self.0.store(value.to_bits(), Relaxed);
+    }
+}
+
+/// Live controls shared between the UI and the audio threads.
+#[derive(Default)]
+pub struct Controls {
+    pub muted: AtomicBool,
+    pub deaf: AtomicBool,
+    pub denoise: AtomicBool,
+    /// Set when a device stopped working, for example because it was unplugged.
+    pub failed: AtomicBool,
+    gain: AtomicF32,
+    volume: AtomicF32,
+    /// Loudness of the microphone after gain, 0 to 1.
+    level: AtomicF32,
+}
+
+impl Controls {
+    pub fn set_levels(&self, gain: f32, volume: f32) {
+        self.gain.set(gain);
+        self.volume.set(volume);
+    }
+    pub fn level(&self) -> f32 {
+        self.level.get()
+    }
+    fn on_error(self: Arc<Self>) -> impl FnMut(cpal::Error) {
+        move |e| {
+            // The stream keeps running after these.
+            if !matches!(e.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged) {
+                self.failed.store(true, Relaxed);
+            }
+        }
+    }
+    pub fn silent(&self) -> bool {
+        self.muted.load(Relaxed) || self.deaf.load(Relaxed)
+    }
+}
+
 /// Decodes everyone's voice and mixes it into one 48 kHz mono signal.
 #[derive(Default)]
-pub struct Mixer(Mutex<HashMap<u32, Speaker>>);
-
-fn is_loud(samples: &[f32]) -> bool {
-    samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32 > 0.0001
+pub struct Mixer {
+    speakers: Mutex<HashMap<u32, Speaker>>,
+    /// Personal volume of people the user has adjusted.
+    volumes: Mutex<HashMap<u32, f32>>,
 }
+
+fn loudness(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// Louder than this counts as speaking.
+pub const SPEAKING: f32 = 0.01;
 
 impl Mixer {
     /// Forgets everyone else, and admits only these people.
     pub fn keep(&self, ids: &[u32]) {
-        let mut speakers = self.0.lock().unwrap();
+        let mut speakers = self.speakers.lock().unwrap();
         speakers.retain(|id, _| ids.contains(id));
         for id in ids {
             if !speakers.contains_key(id)
@@ -51,11 +106,11 @@ impl Mixer {
     }
 
     pub fn push(&self, id: u32, packet: &[u8]) {
-        let mut speakers = self.0.lock().unwrap();
+        let mut speakers = self.speakers.lock().unwrap();
         let Some(s) = speakers.get_mut(&id) else { return };
         let mut pcm = [0.0; FRAME * 6];
         let Ok(n) = s.decoder.decode_float(packet, &mut pcm, false) else { return };
-        if is_loud(&pcm[..n]) {
+        if loudness(&pcm[..n]) > SPEAKING {
             s.loud = Some(Instant::now());
         }
         s.buffer.extend(&pcm[..n]);
@@ -65,13 +120,22 @@ impl Mixer {
     }
 
     pub fn speaking(&self, id: u32) -> bool {
-        let loud = self.0.lock().unwrap().get(&id).and_then(|s| s.loud);
+        let loud = self.speakers.lock().unwrap().get(&id).and_then(|s| s.loud);
         loud.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+    }
+
+    pub fn volume(&self, id: u32) -> f32 {
+        self.volumes.lock().unwrap().get(&id).copied().unwrap_or(1.0)
+    }
+
+    pub fn set_volume(&self, id: u32, volume: f32) {
+        self.volumes.lock().unwrap().insert(id, volume);
     }
 
     fn mix(&self, out: &mut [f32]) {
         out.fill(0.0);
-        for s in self.0.lock().unwrap().values_mut() {
+        for (id, s) in self.speakers.lock().unwrap().iter_mut() {
+            let volume = self.volume(*id);
             s.playing |= s.buffer.len() >= LEAD;
             if !s.playing {
                 continue;
@@ -81,7 +145,7 @@ impl Mixer {
                     s.playing = false;
                     break;
                 };
-                *o += sample;
+                *o += sample * volume;
             }
         }
     }
@@ -113,13 +177,7 @@ impl Resampler {
     }
 }
 
-/// Microphone and speakers, open for as long as this lives.
-pub struct Call {
-    _streams: [Stream; 2],
-    pub muted: Arc<AtomicBool>,
-}
-
-type Error = Box<dyn std::error::Error>;
+pub type Error = Box<dyn std::error::Error>;
 
 macro_rules! for_format {
     ($format:expr, $f:ident($($arg:expr),*)) => {
@@ -133,19 +191,61 @@ macro_rules! for_format {
     };
 }
 
-impl Call {
-    pub fn start(out: Out, mixer: Arc<Mixer>) -> Result<Self, Error> {
-        let host = cpal::default_host();
-        let mic = host.default_input_device().ok_or("No microphone found")?;
-        let speakers = host.default_output_device().ok_or("No speakers found")?;
-        let muted = Arc::new(AtomicBool::new(false));
-        let mic_config = mic.default_input_config()?;
-        let speaker_config = speakers.default_output_config()?;
-        let input = for_format!(mic_config.sample_format(), record(&mic, mic_config, out, muted.clone()))?;
-        let output = for_format!(speaker_config.sample_format(), play(&speakers, speaker_config, mixer))?;
-        input.play()?;
-        output.play()?;
-        Ok(Self { _streams: [input, output], muted })
+/// A running microphone or speaker, closed when dropped.
+pub struct Running(Option<Stream>);
+
+impl Drop for Running {
+    // Closing a stream whose sound server died can block forever, so never do it on the UI thread.
+    fn drop(&mut self) {
+        let stream = self.0.take();
+        std::thread::spawn(move || drop(stream));
+    }
+}
+
+/// Names of the microphones, then of the speakers.
+pub fn devices() -> [Vec<String>; 2] {
+    let host = cpal::default_host();
+    [host.input_devices().map(names).unwrap_or_default(), host.output_devices().map(names).unwrap_or_default()]
+}
+
+fn names(devices: impl Iterator<Item = cpal::Device>) -> Vec<String> {
+    let mut names: Vec<_> = devices.filter_map(|d| name(&d)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn name(device: &cpal::Device) -> Option<String> {
+    Some(device.description().ok()?.name().to_string())
+}
+
+/// Opens the named microphone, or the default one when it is unset or unplugged. Without `out` it only measures.
+pub fn open_mic(chosen: &Option<String>, out: Option<Out>, controls: Arc<Controls>) -> Result<Running, Error> {
+    let host = cpal::default_host();
+    let named = chosen.as_ref().and_then(|c| host.input_devices().ok()?.find(|d| name(d).as_ref() == Some(c)));
+    let device = named.or_else(|| host.default_input_device()).ok_or("No microphone found")?;
+    let config = device.default_input_config()?;
+    let stream = for_format!(config.sample_format(), record(&device, config, out, controls))?;
+    stream.play()?;
+    Ok(Running(Some(stream)))
+}
+
+pub fn open_speakers(chosen: &Option<String>, mixer: Arc<Mixer>, controls: Arc<Controls>) -> Result<Running, Error> {
+    let host = cpal::default_host();
+    let named = chosen.as_ref().and_then(|c| host.output_devices().ok()?.find(|d| name(d).as_ref() == Some(c)));
+    let device = named.or_else(|| host.default_output_device()).ok_or("No speakers found")?;
+    let config = device.default_output_config()?;
+    let stream = for_format!(config.sample_format(), play(&device, config, mixer, controls))?;
+    stream.play()?;
+    Ok(Running(Some(stream)))
+}
+
+fn suppress_noise(state: &mut DenoiseState, frame: &mut [f32]) {
+    for part in frame.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>().0 {
+        // RNNoise works on samples in the 16-bit range.
+        let noisy: Vec<f32> = part.iter().map(|s| s * 32768.0).collect();
+        state.process_frame(&mut part[..], &noisy);
+        part.iter_mut().for_each(|s| *s /= 32768.0);
     }
 }
 
@@ -153,8 +253,8 @@ impl Call {
 fn record<T: SizedSample>(
     device: &cpal::Device,
     config: SupportedStreamConfig,
-    out: Out,
-    muted: Arc<AtomicBool>,
+    out: Option<Out>,
+    controls: Arc<Controls>,
 ) -> Result<Stream, Error>
 where
     f32: FromSample<T>,
@@ -163,6 +263,8 @@ where
     let channels = config.channels() as usize;
     let mut resampler = Resampler::new(config.sample_rate() as usize, RATE);
     let mut frame = Vec::with_capacity(FRAME);
+    let mut denoiser = DenoiseState::new();
+    let on_error = controls.clone().on_error();
     let on_audio = move |data: &[T], _: &_| {
         let mut input = data.chunks(channels).map(|c| c.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32);
         while let Some(sample) = resampler.next(|| input.next()) {
@@ -170,10 +272,16 @@ where
             if frame.len() < FRAME {
                 continue;
             }
+            if controls.denoise.load(Relaxed) {
+                suppress_noise(&mut denoiser, &mut frame);
+            }
+            let gain = controls.gain.get();
+            frame.iter_mut().for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
+            controls.level.set(loudness(&frame));
             // On a stalled uplink drop voice instead of sending it late.
-            let backlog = out.max_capacity() - out.capacity();
-            if !muted.load(Relaxed)
-                && backlog < 50
+            if let Some(out) = &out
+                && !controls.silent()
+                && out.max_capacity() - out.capacity() < 50
                 && let Ok(packet) = encoder.encode_vec_float(&frame, 1000)
             {
                 let _ = out.try_send(Message::binary([&[VOICE], &packet[..]].concat()));
@@ -181,19 +289,22 @@ where
             frame.clear();
         }
     };
-    Ok(device.build_input_stream(config.into(), on_audio, |e| eprintln!("Microphone: {e}"), None)?)
+    Ok(device.build_input_stream(config.into(), on_audio, on_error, None)?)
 }
 
 fn play<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: SupportedStreamConfig,
     mixer: Arc<Mixer>,
+    controls: Arc<Controls>,
 ) -> Result<Stream, Error> {
     let channels = config.channels() as usize;
     let mut resampler = Resampler::new(RATE, config.sample_rate() as usize);
     let mut block = [0.0; FRAME / 4];
     let mut used = block.len();
+    let on_error = controls.clone().on_error();
     let on_audio = move |data: &mut [T], _: &_| {
+        let volume = if controls.deaf.load(Relaxed) { 0.0 } else { controls.volume.get() };
         for out in data.chunks_mut(channels) {
             let sample = resampler.next(|| {
                 if used == block.len() {
@@ -203,10 +314,10 @@ fn play<T: SizedSample + FromSample<f32>>(
                 used += 1;
                 Some(block[used - 1])
             });
-            out.fill(T::from_sample(sample.unwrap_or(0.0).clamp(-1.0, 1.0)));
+            out.fill(T::from_sample((sample.unwrap_or(0.0) * volume).clamp(-1.0, 1.0)));
         }
     };
-    Ok(device.build_output_stream(config.into(), on_audio, |e| eprintln!("Speakers: {e}"), None)?)
+    Ok(device.build_output_stream(config.into(), on_audio, on_error, None)?)
 }
 
 #[cfg(test)]
@@ -229,6 +340,25 @@ mod tests {
     }
 
     #[test]
+    fn fan_noise_is_suppressed() {
+        let mut state = DenoiseState::new();
+        let (mut seed, mut low) = (1u32, 0.0);
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low = low * 0.9 + (seed as f32 / u32::MAX as f32 - 0.5) * 0.05;
+            low
+        };
+        let mut frame = vec![0.0; FRAME];
+        let mut before = 0.0;
+        for _ in 0..200 {
+            frame.fill_with(&mut noise);
+            before = loudness(&frame);
+            suppress_noise(&mut state, &mut frame);
+        }
+        assert!(before > SPEAKING && loudness(&frame) < before / 30.0, "{before} became {}", loudness(&frame));
+    }
+
+    #[test]
     fn mixer_plays_only_admitted_people() {
         let mixer = Mixer::default();
         mixer.keep(&[1]);
@@ -242,9 +372,10 @@ mod tests {
         assert!(mixer.speaking(1) && !mixer.speaking(2));
         let mut out = [0.0; LEAD];
         mixer.mix(&mut out);
-        assert!(is_loud(&out));
-        mixer.keep(&[]);
+        assert!(loudness(&out) > SPEAKING);
+        mixer.set_volume(1, 0.0);
+        mixer.push(1, &encoder.encode_vec_float(&[0.5; FRAME], 1000).unwrap());
         mixer.mix(&mut out);
-        assert!(!is_loud(&out));
+        assert_eq!(loudness(&out), 0.0);
     }
 }
