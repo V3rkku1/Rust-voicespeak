@@ -196,8 +196,7 @@ impl Share {
 
 /// Where frames come from.
 enum Source {
-    /// The picture is the first one, because Windows streams nothing before something on the screen changes.
-    Stream(VideoRecorder, FrameReceiver, Option<RgbaImage>),
+    Stream(VideoRecorder, FrameReceiver),
     Camera(card::Camera),
     #[cfg(target_os = "linux")]
     Poll(Monitor),
@@ -217,26 +216,18 @@ impl Source {
         #[cfg(not(any(windows, target_os = "macos")))]
         let (recorder, frames) = monitor.video_recorder()?;
         recorder.start()?;
-        let first = if cfg!(windows) {
-            monitor.capture_image().ok()
-        } else {
-            None
-        };
-        Ok(Self::Stream(recorder, frames, first))
+        Ok(Self::Stream(recorder, frames))
     }
 
     /// The newest picture, or `None` if there was no new one for a while.
-    fn next(&mut self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
-        let frames = match self {
+    fn next(&self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
+        let (_, frames) = match self {
             #[cfg(target_os = "linux")]
             Self::Shared(grabber) => return grabber.grab().map(Some),
             #[cfg(target_os = "linux")]
             Self::Poll(monitor) => return Ok(Some(monitor.capture_image()?)),
             Self::Camera(camera) => return camera.next(),
-            Self::Stream(_, frames, first) => match first.take() {
-                Some(image) => return Ok(Some(image)),
-                None => frames,
-            },
+            Self::Stream(recorder, frames) => (recorder, frames),
         };
         let mut frame = match frames.recv_timeout(Duration::from_millis(200)) {
             Ok(frame) => frame,
@@ -320,11 +311,11 @@ fn reopen(id: u32, name: &str, stop: &AtomicBool) -> Result<Option<Source>, Box<
             .find(|m| m.id().is_ok_and(|i| i == id))
             .or_else(|| monitors.iter().find(|m| m.name().is_ok_and(|n| n == name)));
         match same {
-            Some(monitor) => match Source::open(monitor.clone()) {
-                Ok(source) => return Ok(Some(source)),
-                Err(e) if cfg!(test) => println!("{:?} not opened: {e}", lost.elapsed()),
-                Err(_) => {}
-            },
+            Some(monitor) => {
+                if let Ok(source) = Source::open(monitor.clone()) {
+                    return Ok(Some(source));
+                }
+            }
             None if lost.elapsed() > Duration::from_secs(10) => {
                 return Err("the screen is gone".into());
             }
@@ -372,9 +363,6 @@ fn capture(
                 let What::Screen(id) = what else {
                     return Err(e);
                 };
-                if cfg!(test) {
-                    println!("lost: {e}");
-                }
                 match reopen(*id, &name, stop)? {
                     Some(again) => {
                         source = again;
@@ -396,7 +384,7 @@ fn capture(
         }
         last = image;
     }
-    if let Source::Stream(recorder, ..) = &source {
+    if let Source::Stream(recorder, _) = &source {
         let _ = recorder.stop();
     }
     drop(tx);
@@ -649,7 +637,9 @@ mod tests {
                 if ($h -ne $old -and $h -ge 600 -and $u::ChangeDisplaySettingsA($m, 0) -eq 0) { "$old $h"; exit }
             }"#;
         let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Sent::default()));
-        let (out, _kept) = tokio::sync::mpsc::channel(10_000);
+        let (out, mut pictures) = tokio::sync::mpsc::channel(10_000);
+        // Five waiting ones look like a slow connection, and nothing more is sent.
+        thread::spawn(move || while pictures.blocking_recv().is_some() {});
         let id = Monitor::all().unwrap()[0].id().unwrap();
         let (stopped, counters) = (stop.clone(), sent.clone());
         let sharing = thread::spawn(move || {
@@ -669,35 +659,13 @@ mod tests {
             .output()
             .unwrap();
         println!("{output:?}");
-        let state = || {
-            for m in Monitor::all().unwrap() {
-                let picture = m.capture_image().map(|i| i.dimensions());
-                println!("{:?} {:?} {:?} {picture:?}", m.id(), m.name(), m.height());
-            }
-        };
-        for _ in 0..4 {
-            thread::sleep(Duration::from_secs(1));
-            println!("sent {}", sent.height.load(Relaxed));
-            state();
-        }
+        thread::sleep(Duration::from_secs(4));
         let after = sent.height.load(Relaxed);
-        let frames = sent.frames.load(Relaxed);
-        println!("{before} lines, then {after}, in {frames} pictures");
+        println!("{before} lines, then {after}");
         assert!(!sharing.is_finished(), "still sharing");
-        stop.store(true, Relaxed);
-        println!("ended {:?}", sharing.join().unwrap());
-        match Source::open(Monitor::all().unwrap().remove(0)) {
-            Ok(mut again) => {
-                for _ in 0..5 {
-                    println!(
-                        "again {:?}",
-                        again.next().map(|i| i.map(|i| i.dimensions()))
-                    );
-                }
-            }
-            Err(e) => println!("not opened again: {e}"),
-        }
         assert!(before > 0 && after > 0 && before != after);
+        stop.store(true, Relaxed);
+        sharing.join().unwrap().unwrap();
     }
 
     #[test]
