@@ -3,15 +3,15 @@ use crate::{
     card,
     screen::{HEIGHTS, Quality, RATES},
     sound,
-    theme::{self, ACCENTS, Look, THEMES, dim, heading, icon, primary},
+    theme::{self, ACCENTS, Look, THEMES, choose_color, dim, heading, icon, primary, toggle},
 };
-use eframe::egui::{self, Align, Layout, Margin, RichText, Sense, StrokeKind, Ui, vec2};
+use eframe::egui::{self, Margin, RichText, Sense, StrokeKind, Ui, vec2};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
-use voicespeak::{MAX_NAME, MAX_STATUS, MIN_PASSWORD};
+use voicespeak::{MAX_BIO, MAX_NAME, MAX_STATUS, MIN_PASSWORD, Person};
 
 /// Keys that both egui and the system-wide hotkey library know, and that nobody types text with.
 const TALK_KEYS: [&str; 15] = [
@@ -72,18 +72,22 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Profile,
-    Voice,
-    Screen,
-    Look,
-}
+/// The groups that they are in, and their names. An empty group is the one before.
+const TABS: [(&str, &str); 6] = [
+    ("User settings", "My account"),
+    ("", "Profile"),
+    ("App settings", "Voice"),
+    ("", "Screen share"),
+    ("", "Appearance"),
+    ("", "Notifications"),
+];
 
 pub struct Window {
-    tab: Tab,
+    tab: usize,
     name: String,
     status: String,
+    bio: String,
+    color: u32,
     /// The screen quality that running shares already use.
     pub screen: Quality,
     passwords: [String; 2],
@@ -97,6 +101,8 @@ pub struct Outcome {
     pub close: bool,
     pub rename: Option<String>,
     pub status: Option<String>,
+    /// The text about the user, and the color of their profile.
+    pub profile: Option<(String, u32)>,
     /// Choose a profile picture, or remove it.
     pub picture: Option<bool>,
     /// The old password and the new one.
@@ -105,11 +111,15 @@ pub struct Outcome {
 }
 
 impl Window {
-    pub fn new(name: &str, status: String, screen: Quality) -> Self {
+    pub fn new(name: &str, me: Option<&Person>, screen: Quality) -> Self {
+        let profile = |me: &Person| (me.status.clone(), me.bio.clone(), me.color);
+        let (status, bio, color) = me.map(profile).unwrap_or_default();
         Self {
-            tab: Tab::Profile,
+            tab: 0,
             name: name.into(),
             status,
+            bio,
+            color,
             screen,
             passwords: Default::default(),
             devices: audio::devices(),
@@ -126,91 +136,58 @@ impl Window {
         in_call: bool,
     ) -> Outcome {
         let mut outcome = Outcome::default();
-        let modal = egui::Modal::new("settings".into()).show(ctx, |ui| {
-            ui.set_width(620.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::bold("Settings").size(20.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    outcome.close = icon(ui, "✖", "Close settings", None, 30.0).clicked();
-                });
-            });
-            ui.separator();
-            ui.horizontal_top(|ui| {
-                ui.set_height(410.0);
-                ui.vertical(|ui| {
-                    ui.set_width(140.0);
-                    for (tab, name) in [
-                        (Tab::Profile, "Profile"),
-                        (Tab::Voice, "Voice"),
-                        (Tab::Screen, "Screen share"),
-                        (Tab::Look, "Appearance"),
-                    ] {
-                        let row =
-                            egui::Button::new((name, egui::Atom::grow())).selected(self.tab == tab);
-                        if ui
-                            .add(row.frame_when_inactive(false).min_size(vec2(140.0, 34.0)))
-                            .clicked()
-                        {
-                            self.tab = tab;
-                            self.test = None;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.vertical(|ui| match self.tab {
-                    Tab::Profile => self.profile(ui, s, &mut outcome),
-                    Tab::Voice => self.voice(ui, s, controls, in_call),
-                    Tab::Screen => quality(ui, &mut s.screen, (1920, 1080)),
-                    Tab::Look => look(ui, s),
-                });
-            });
-        });
-        outcome.close |= modal.should_close();
+        let mut tab = self.tab;
+        let (close, log_out) = pages(
+            ctx,
+            "settings",
+            &TABS,
+            &mut tab,
+            Some("Log out"),
+            |ui, tab| match tab {
+                0 => self.account(ui, &mut outcome),
+                1 => self.profile(ui, &mut outcome),
+                2 => self.voice(ui, s, controls, in_call),
+                3 => quality(ui, &mut s.screen, (1920, 1080)),
+                4 => look(ui, s),
+                _ => {
+                    toggle(ui, &mut s.sounds, "Sounds for messages and people in calls");
+                    toggle(ui, &mut s.flash, "Flash the taskbar for new messages");
+                    ui.separator();
+                    toggle(ui, &mut s.update, "Install updates automatically");
+                    let version = env!("CARGO_PKG_VERSION");
+                    let version = format!("Version {version}. Emoji by Twemoji, CC-BY 4.0");
+                    ui.label(RichText::new(version).small().color(dim(ui)));
+                }
+            },
+        );
+        if tab != self.tab {
+            self.tab = tab;
+            self.test = None;
+        }
+        (outcome.close, outcome.log_out) = (close, log_out);
         outcome
     }
 
-    fn profile(&mut self, ui: &mut Ui, s: &mut Settings, outcome: &mut Outcome) {
-        heading(ui, "Profile picture");
-        ui.horizontal(|ui| {
-            if ui.add(primary(ui, "Choose a picture")).clicked() {
-                outcome.picture = Some(true);
-            }
-            if ui.button("Remove").clicked() {
-                outcome.picture = Some(false);
-            }
-        });
-        ui.add_space(8.0);
+    fn account(&mut self, ui: &mut Ui, outcome: &mut Outcome) {
         heading(ui, "Your name");
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::singleline(&mut self.name)
                 .char_limit(MAX_NAME)
-                .desired_width(220.0);
+                .desired_width(260.0);
             ui.add(edit.margin(Margin::symmetric(12, 8)));
             let save = primary(ui, "Save");
             if ui.add_enabled(!self.name.trim().is_empty(), save).clicked() {
                 outcome.rename = Some(self.name.trim().into());
             }
         });
-        ui.add_space(8.0);
-        heading(ui, "Your status, for everyone to see");
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.status)
-                .char_limit(MAX_STATUS)
-                .hint_text("What are you up to?")
-                .desired_width(220.0);
-            ui.add(edit.margin(Margin::symmetric(12, 8)));
-            if ui.add(primary(ui, "Set")).clicked() {
-                outcome.status = Some(self.status.clone());
-            }
-        });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         heading(ui, "Change password");
         ui.horizontal(|ui| {
             for (value, hint) in self.passwords.iter_mut().zip(["Current", "New"]) {
                 let edit = egui::TextEdit::singleline(value)
                     .password(true)
                     .hint_text(hint)
-                    .desired_width(120.0);
+                    .desired_width(140.0);
                 ui.add(edit.margin(Margin::symmetric(12, 8)));
             }
             let ready =
@@ -223,18 +200,41 @@ impl Window {
                 outcome.change_password = Some(std::mem::take(&mut self.passwords));
             }
         });
-        ui.add_space(8.0);
-        heading(ui, "This app");
-        ui.checkbox(&mut s.flash, "Flash the taskbar when a message arrives");
-        ui.checkbox(
-            &mut s.sounds,
-            "Play sounds for messages and for people joining a call",
-        );
-        ui.checkbox(&mut s.update, "Install updates automatically");
-        ui.add_space(8.0);
-        outcome.log_out = ui
-            .button(RichText::new("Log out").color(theme::alert(ui)))
-            .clicked();
+    }
+
+    fn profile(&mut self, ui: &mut Ui, outcome: &mut Outcome) {
+        heading(ui, "Avatar");
+        ui.horizontal(|ui| {
+            if ui.add(primary(ui, "Change avatar")).clicked() {
+                outcome.picture = Some(true);
+            }
+            if ui.button("Remove avatar").clicked() {
+                outcome.picture = Some(false);
+            }
+        });
+        ui.add_space(12.0);
+        heading(ui, "Custom status");
+        let status = egui::TextEdit::singleline(&mut self.status)
+            .char_limit(MAX_STATUS)
+            .hint_text("What are you up to?")
+            .desired_width(420.0);
+        ui.add(status.margin(Margin::symmetric(12, 8)));
+        ui.add_space(12.0);
+        heading(ui, "About me");
+        let bio = egui::TextEdit::multiline(&mut self.bio)
+            .char_limit(MAX_BIO)
+            .hint_text("You can use **bold** and more here")
+            .desired_rows(4)
+            .desired_width(420.0);
+        ui.add(bio.margin(Margin::symmetric(12, 8)));
+        ui.add_space(12.0);
+        heading(ui, "Banner color");
+        choose_color(ui, &mut self.color);
+        ui.add_space(16.0);
+        if ui.add(primary(ui, "Save changes")).clicked() {
+            outcome.status = Some(self.status.clone());
+            outcome.profile = Some((self.bio.clone(), self.color));
+        }
     }
 
     fn voice(&mut self, ui: &mut Ui, s: &mut Settings, controls: &Arc<Controls>, in_call: bool) {
@@ -275,10 +275,11 @@ impl Window {
                     .on_hover_text(hint);
             }
         });
-        ui.checkbox(&mut s.denoise, "Suppress background noise");
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut s.push_to_talk, "Push to talk, with");
-            ui.add_enabled_ui(s.push_to_talk, |ui| {
+        toggle(ui, &mut s.denoise, "Noise suppression");
+        toggle(ui, &mut s.push_to_talk, "Push to talk");
+        ui.add_enabled_ui(s.push_to_talk, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Shortcut");
                 egui::ComboBox::from_id_salt("talk key")
                     .selected_text(&s.talk_key)
                     .width(80.0)
@@ -321,6 +322,74 @@ impl Window {
         });
         ui.label(RichText::new(&self.error).color(theme::alert(ui)));
     }
+}
+
+/// Covers the window with a list of pages on the left and the chosen one next to it.
+/// `last` is a red entry at the end of the list. Tells whether to close, and whether that was clicked.
+pub fn pages(
+    ctx: &egui::Context,
+    id: &'static str,
+    tabs: &[(&str, &str)],
+    tab: &mut usize,
+    last: Option<&str>,
+    add: impl FnOnce(&mut Ui, usize),
+) -> (bool, bool) {
+    const LIST: f32 = 216.0;
+    let all = ctx.content_rect();
+    let visuals = ctx.global_style().visuals.clone();
+    let (mut close, mut clicked) = (false, false);
+    let modal = egui::Modal::new(id.into()).frame(egui::Frame::new());
+    let modal = modal.show(ctx, |ui| {
+        ui.allocate_exact_size(all.size(), Sense::hover());
+        // In the middle, but the list reaches the edge.
+        let left = all.left() + LIST + ((all.width() - 960.0) / 2.0).max(0.0);
+        let list = all.with_max_x(left);
+        let back = visuals.window_fill;
+        let page = back.lerp_to_gamma(visuals.extreme_bg_color, 0.4);
+        ui.painter().rect_filled(all, 0, page);
+        ui.painter().rect_filled(list, 0, back);
+        let part = |rect| egui::UiBuilder::new().max_rect(rect);
+        let list = list.with_min_x(left - LIST).shrink2(vec2(12.0, 40.0));
+        ui.scope_builder(part(list), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, (group, name)) in tabs.iter().enumerate() {
+                if !group.is_empty() {
+                    ui.add_space(if i == 0 { 0.0 } else { 12.0 });
+                    heading(ui, group);
+                }
+                if theme::tab(ui, name, *tab == i, None).clicked() {
+                    *tab = i;
+                }
+            }
+            if let Some(last) = last {
+                ui.separator();
+                clicked = theme::tab(ui, last, false, Some(theme::alert(ui))).clicked();
+            }
+        });
+        let right = (left + 700.0).min(all.right() - 72.0);
+        let page = all.with_min_x(left + 32.0).with_max_x(right);
+        ui.scope_builder(part(page.with_min_y(all.top() + 40.0)), |ui| {
+            let area = egui::ScrollArea::vertical().auto_shrink(false);
+            area.id_salt((id, *tab)).show(ui, |ui| {
+                ui.label(theme::bold(tabs[*tab].1).size(20.0));
+                ui.add_space(16.0);
+                // Beside the scroll bar, and with labels in the middle of their rows.
+                ui.set_max_width(ui.available_width() - 16.0);
+                ui.spacing_mut().interact_size.y = 32.0;
+                add(ui, *tab);
+                ui.add_space(40.0);
+            });
+        });
+        let at = egui::pos2(right + 16.0, all.top() + 36.0);
+        let corner = egui::Rect::from_min_size(at, vec2(40.0, 64.0));
+        ui.scope_builder(part(corner), |ui| {
+            ui.vertical_centered(|ui| {
+                close = icon(ui, "✖", "Close settings", None, 36.0).clicked();
+                ui.label(theme::bold("ESC").small().color(dim(ui)));
+            });
+        });
+    });
+    (close || modal.should_close(), clicked)
 }
 
 pub fn percent(value: &mut f32, most: f32) -> egui::Slider<'_> {
@@ -377,14 +446,18 @@ pub fn quality(ui: &mut Ui, q: &mut Quality, (width, height): (u32, u32)) {
     ui.label(RichText::new(hint).small().color(dim(ui)));
     graphics_card(ui, &mut q.card);
     if sound::SUPPORTED {
-        ui.checkbox(&mut q.sound, "Share the sound of this computer")
+        toggle(ui, &mut q.sound, "Share the sound of this computer")
             .on_hover_text("Everything that plays, except for Voicespeak itself");
     }
 }
 
 /// Everyone who sends or watches 4K needs this, because processors are too slow for it.
 fn graphics_card(ui: &mut Ui, wanted: &mut bool) {
-    ui.checkbox(wanted, "Use the graphics card to send and watch screens");
+    toggle(
+        ui,
+        wanted,
+        "Use the graphics card to send and watch screens",
+    );
     if !*wanted {
         return;
     }
@@ -459,7 +532,7 @@ fn look(ui: &mut Ui, s: &mut Settings) {
         ui.selectable_value(&mut look.floating, false, "Columns");
         ui.selectable_value(&mut look.floating, true, "Floating cards");
     });
-    ui.checkbox(&mut look.compact, "Compact messages");
+    toggle(ui, &mut look.compact, "Compact messages");
     ui.add_space(6.0);
     heading(ui, "Corners");
     ui.add(egui::Slider::new(&mut look.rounding, 0..=24).show_value(false));

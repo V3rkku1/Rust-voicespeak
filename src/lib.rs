@@ -15,15 +15,57 @@ pub const SOUND: u8 = 3;
 pub const MAX_TEXT: usize = 2000;
 pub const MAX_NAME: usize = 32;
 pub const MAX_STATUS: usize = 60;
+pub const MAX_BIO: usize = 190;
+pub const MAX_TOPIC: usize = 200;
+/// Seconds that slow mode can keep somebody waiting.
+pub const MAX_SLOW: u32 = 6 * 3600;
+/// People that a full voice channel can be limited to.
+pub const MAX_LIMIT: u32 = 99;
+/// Four weeks.
+pub const MAX_TIMEOUT: u32 = 28 * 24 * 60;
 pub const MIN_PASSWORD: usize = 8;
 pub const MAX_FILE: usize = 10 * 1024 * 1024;
-/// What people can react with. Messages refer to these by position.
+/// Reactions that versions up to 0.5.1 know. Messages refer to these by position, and to others by their text.
 pub const REACTIONS: [&str; 6] = ["👍", "❤", "😂", "🎉", "😮", "👀"];
 /// Fits a key frame of a 4K screen.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 pub const MAX_AVATAR: usize = 512 * 1024;
 /// Messages sent at once when a conversation is opened, searched or scrolled back.
 pub const PAGE: usize = 50;
+
+/// What a role can allow, as bits.
+pub const MANAGE_ROOMS: u32 = 1;
+pub const MANAGE_MESSAGES: u32 = 2;
+pub const MODERATE_PEOPLE: u32 = 4;
+pub const MANAGE_INVITE: u32 = 8;
+pub const PERMISSIONS: [(u32, &str, &str); 4] = [
+    (
+        MANAGE_ROOMS,
+        "Manage Channels",
+        "Create, edit and delete channels",
+    ),
+    (
+        MANAGE_MESSAGES,
+        "Manage Messages",
+        "Pin and delete messages of others, and ignore slow mode",
+    ),
+    (
+        MODERATE_PEOPLE,
+        "Moderate Members",
+        "Time out, ban and disconnect people who have no permissions",
+    ),
+    (
+        MANAGE_INVITE,
+        "Manage Invite",
+        "Replace the invite link, so that the old one stops working",
+    ),
+];
+
+/// The position in `REACTIONS`, with or without the mark that asks for the colored version.
+pub fn known_reaction(emoji: &str) -> Option<usize> {
+    let plain = emoji.trim_end_matches('\u{fe0f}');
+    REACTIONS.iter().position(|r| *r == plain)
+}
 
 /// Where a message is written. `Dm` names the other person, so each side sees a different id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,10 +77,32 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Role {
     Member,
-    /// Manages rooms, deletes messages in them and bans members.
+    /// Has every permission.
     Moderator,
-    /// The first account. Also chooses the moderators.
+    /// The first account. Also chooses the moderators and makes other roles.
     Owner,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Presence {
+    #[default]
+    Online,
+    Idle,
+    DoNotDisturb,
+    /// Others see this account as offline.
+    Invisible,
+}
+
+/// A role made by the owner. The first one with a color also colors the names of its people.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Badge {
+    /// 0 asks the server for a new one.
+    pub id: u32,
+    pub name: String,
+    /// 0xRRGGBB, or 0 for none.
+    pub color: u32,
+    /// Bits like `MANAGE_ROOMS`.
+    pub can: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +139,12 @@ pub enum ClientMsg {
     SetStatus {
         text: String,
     },
+    SetPresence(Presence),
+    /// `color` is behind the picture in the profile.
+    SetProfile {
+        bio: String,
+        color: u32,
+    },
     RenameServer {
         name: String,
     },
@@ -103,6 +173,11 @@ pub enum ClientMsg {
         id: u64,
         reaction: usize,
     },
+    /// The same with any emoji.
+    ReactWith {
+        id: u64,
+        emoji: String,
+    },
     Typing {
         place: Place,
     },
@@ -121,7 +196,11 @@ pub enum ClientMsg {
     CreateRoom {
         name: String,
         voice: bool,
+        #[serde(default)]
+        category: String,
     },
+    /// Changes everything but the kind of room.
+    EditRoom(Room),
     RenameRoom {
         id: u32,
         name: String,
@@ -133,9 +212,27 @@ pub enum ClientMsg {
         id: u32,
         role: Role,
     },
+    SaveBadge(Badge),
+    DeleteBadge {
+        id: u32,
+    },
+    GiveBadge {
+        id: u32,
+        badge: u32,
+        on: bool,
+    },
     Ban {
         id: u32,
         banned: bool,
+    },
+    /// Keeps somebody from writing, reacting and talking. 0 ends it.
+    TimeOut {
+        id: u32,
+        minutes: u32,
+    },
+    /// Takes somebody out of their voice room.
+    Disconnect {
+        id: u32,
     },
     Voice {
         room: Option<u32>,
@@ -161,6 +258,9 @@ pub enum ServerMsg {
         rooms: Vec<Room>,
         dms: Vec<u32>,
         unread: Vec<(Place, u32)>,
+        /// How many of the unread ones in each room mention this account.
+        #[serde(default)]
+        mentions: Vec<(u32, u32)>,
     },
     Server(Server),
     Rooms(Vec<Room>),
@@ -194,13 +294,24 @@ pub struct Server {
     pub name: String,
     /// Lets people create an account.
     pub invite: String,
+    /// From the highest to the lowest.
+    #[serde(default)]
+    pub badges: Vec<Badge>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Room {
     pub id: u32,
     pub name: String,
     pub voice: bool,
+    pub topic: String,
+    /// Empty for the standard one of its kind.
+    pub category: String,
+    /// Seconds between two messages of one person.
+    pub slow: u32,
+    /// How many people fit in, or 0 for any number.
+    pub limit: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -218,6 +329,12 @@ pub struct Chat {
     pub file: Option<FileInfo>,
     /// Who reacted, in the order of `REACTIONS`.
     pub reactions: [Vec<u32>; REACTIONS.len()],
+    /// Who reacted with other emoji.
+    #[serde(default)]
+    pub others: Vec<(String, Vec<u32>)>,
+    /// Written by the server because the author joined.
+    #[serde(default)]
+    pub joined: bool,
 }
 
 /// The start of the message being answered, or `None` if it was deleted.
@@ -248,4 +365,30 @@ pub struct Person {
     pub sharing: bool,
     pub muted: bool,
     pub deaf: bool,
+    #[serde(default)]
+    pub presence: Presence,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub color: u32,
+    /// Ids of their badges, from the highest to the lowest.
+    #[serde(default)]
+    pub badges: Vec<u32>,
+    /// What those allow together. Moderators and the owner may do more, see `may`.
+    #[serde(default)]
+    pub can: u32,
+    /// Milliseconds since the Unix epoch, or 0.
+    #[serde(default)]
+    pub timed_out_until: u64,
+}
+
+impl Person {
+    pub fn may(&self, permission: u32) -> bool {
+        self.role >= Role::Moderator || self.can & permission != 0
+    }
+
+    /// People can only moderate others of a lower rank.
+    pub fn rank(&self) -> (Role, bool) {
+        (self.role, self.can != 0)
+    }
 }

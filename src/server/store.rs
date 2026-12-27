@@ -8,7 +8,7 @@ use argon2::{
         rand_core::{OsRng, RngCore},
     },
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, params, types::Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -30,6 +30,11 @@ pub struct User {
     pub banned: bool,
     pub avatar: Option<String>,
     pub status: String,
+    pub presence: Presence,
+    pub bio: String,
+    pub color: u32,
+    pub timed_out_until: u64,
+    pub badges: Vec<u32>,
 }
 
 /// One stored message. `peer` is set for direct messages, `room` for the others.
@@ -83,6 +88,16 @@ pub fn matches(password: &str, hash: &str) -> bool {
 }
 
 const ROLES: [Role; 3] = [Role::Member, Role::Moderator, Role::Owner];
+const PRESENCES: [Presence; 4] = [
+    Presence::Online,
+    Presence::Idle,
+    Presence::DoNotDisturb,
+    Presence::Invisible,
+];
+
+/// The columns that `user` reads.
+const USER: &str = "id, name, role, banned, avatar, status, presence, bio, color, timeout,
+    (SELECT group_concat(badge) FROM (SELECT badge FROM user_badges WHERE user = users.id ORDER BY badge))";
 
 fn user(row: &Row) -> rusqlite::Result<User> {
     let role = ROLES[row.get::<_, usize>(2)?.min(ROLES.len() - 1)];
@@ -93,6 +108,16 @@ fn user(row: &Row) -> rusqlite::Result<User> {
         banned: row.get(3)?,
         avatar: row.get(4)?,
         status: row.get(5)?,
+        presence: PRESENCES[row.get::<_, usize>(6)?.min(PRESENCES.len() - 1)],
+        bio: row.get(7)?,
+        color: row.get(8)?,
+        timed_out_until: row.get(9)?,
+        badges: row
+            .get::<_, Option<String>>(10)?
+            .iter()
+            .flat_map(|ids| ids.split(','))
+            .filter_map(|id| id.parse().ok())
+            .collect(),
     })
 }
 
@@ -138,6 +163,35 @@ ALTER TABLE messages ADD pinned INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 3;
 ";
 
+const VERSION_4: &str = "
+ALTER TABLE users ADD presence INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD bio TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD color INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD timeout INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD topic TEXT NOT NULL DEFAULT '';
+ALTER TABLE rooms ADD category TEXT NOT NULL DEFAULT '';
+ALTER TABLE rooms ADD slow INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD people INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD joined INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE badges(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color INTEGER NOT NULL, can INTEGER NOT NULL);
+CREATE TABLE user_badges(
+    user INTEGER NOT NULL REFERENCES users, badge INTEGER NOT NULL REFERENCES badges ON DELETE CASCADE,
+    PRIMARY KEY(user, badge)) WITHOUT ROWID;
+PRAGMA user_version = 4;
+";
+
+#[cfg(test)]
+pub fn create_version_3(dir: &Path) {
+    let db = Connection::open(dir.join("voicespeak.db")).unwrap();
+    db.execute_batch(&format!(
+        "{SCHEMA} {VERSION_2} {VERSION_3}
+        INSERT INTO users(name, key, password, role, status) VALUES ('Ann', 'ann', '', 2, 'busy');
+        INSERT INTO messages(room, author, text, time) VALUES (1, 1, 'old', 5);
+        INSERT INTO reactions VALUES (1, 0, 1);"
+    ))
+    .unwrap();
+}
+
 /// Tokens are random, so unlike passwords they need no slow hash.
 fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token))
@@ -158,10 +212,11 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
         match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
-            0 => db.execute_batch(&format!("BEGIN; {SCHEMA} {VERSION_2} {VERSION_3} COMMIT;"))?,
-            1 => db.execute_batch(&format!("BEGIN; {VERSION_2} {VERSION_3} COMMIT;"))?,
-            2 => db.execute_batch(&format!("BEGIN; {VERSION_3} COMMIT;"))?,
-            3 => {}
+            version @ 0..=4 => {
+                let steps = [SCHEMA, VERSION_2, VERSION_3, VERSION_4];
+                let missing = steps[version..].concat();
+                db.execute_batch(&format!("BEGIN; {missing} COMMIT;"))?;
+            }
             newer => {
                 return Err(
                     format!("the database is version {newer}, made by a newer server").into(),
@@ -243,10 +298,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_presence(&self, user: u32, presence: Presence) -> Result<()> {
+        let sql = "UPDATE users SET presence = ? WHERE id = ?";
+        self.db.execute(sql, params![presence as u32, user])?;
+        Ok(())
+    }
+
+    pub fn set_profile(&self, user: u32, bio: &str, color: u32) -> Result<()> {
+        let sql = "UPDATE users SET bio = ?, color = ? WHERE id = ?";
+        self.db.execute(sql, params![bio, color, user])?;
+        Ok(())
+    }
+
+    pub fn set_timeout(&self, user: u32, until: u64) -> Result<()> {
+        let sql = "UPDATE users SET timeout = ? WHERE id = ?";
+        self.db.execute(sql, params![until, user])?;
+        Ok(())
+    }
+
     pub fn users(&self) -> Result<Vec<User>> {
-        let mut query = self.db.prepare_cached(
-            "SELECT id, name, role, banned, avatar, status FROM users ORDER BY key",
-        )?;
+        let mut query = self
+            .db
+            .prepare_cached(&format!("SELECT {USER} FROM users ORDER BY key"))?;
         Ok(query
             .query_map([], user)?
             .collect::<rusqlite::Result<_>>()?)
@@ -256,7 +329,7 @@ impl Store {
         let found = self
             .db
             .query_row(
-                "SELECT id, name, role, banned, avatar, status FROM users WHERE id = ?",
+                &format!("SELECT {USER} FROM users WHERE id = ?"),
                 [id],
                 user,
             )
@@ -266,11 +339,10 @@ impl Store {
 
     /// The account and its password hash.
     pub fn find_user(&self, name: &str) -> Result<Option<(User, String)>> {
-        let sql =
-            "SELECT id, name, role, banned, avatar, status, password FROM users WHERE key = ?";
+        let sql = format!("SELECT {USER}, password FROM users WHERE key = ?");
         Ok(self
             .db
-            .query_row(sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(6)?)))
+            .query_row(&sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(11)?)))
             .optional()?)
     }
 
@@ -338,17 +410,63 @@ impl Store {
         Ok(())
     }
 
+    // Roles made by the owner
+
+    pub fn badges(&self) -> Result<Vec<Badge>> {
+        let sql = "SELECT id, name, color, can FROM badges ORDER BY id";
+        let badge = |r: &Row| {
+            Ok(Badge {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                can: r.get(3)?,
+            })
+        };
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_map([], badge)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Changes a role, or adds one if its id is 0.
+    pub fn save_badge(&self, b: &Badge) -> Result<()> {
+        let sql = "INSERT INTO badges VALUES (NULLIF(?, 0), ?, ?, ?)
+            ON CONFLICT DO UPDATE SET name = excluded.name, color = excluded.color, can = excluded.can";
+        self.db
+            .execute(sql, params![b.id, b.name, b.color, b.can])?;
+        Ok(())
+    }
+
+    pub fn delete_badge(&self, id: u32) -> Result<()> {
+        self.db.execute("DELETE FROM badges WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    pub fn give_badge(&self, user: u32, badge: u32, on: bool) -> Result<()> {
+        let sql = match on {
+            true => "INSERT OR IGNORE INTO user_badges VALUES (?, ?)",
+            false => "DELETE FROM user_badges WHERE user = ? AND badge = ?",
+        };
+        self.db.execute(sql, [user, badge])?;
+        Ok(())
+    }
+
     // Rooms
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
-        let mut query = self
-            .db
-            .prepare_cached("SELECT id, name, voice FROM rooms ORDER BY id")?;
+        let mut query = self.db.prepare_cached(
+            "SELECT id, name, voice, topic, category, slow, people FROM rooms ORDER BY id",
+        )?;
         let room = |r: &Row| {
             Ok(Room {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 voice: r.get(2)?,
+                topic: r.get(3)?,
+                category: r.get(4)?,
+                slow: r.get(5)?,
+                limit: r.get(6)?,
             })
         };
         Ok(query
@@ -356,12 +474,30 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn add_room(&self, name: &str, voice: bool) -> Result<()> {
+    pub fn add_room(&self, name: &str, voice: bool, category: &str) -> Result<()> {
         self.db.execute(
-            "INSERT INTO rooms(name, voice) VALUES (?, ?)",
-            params![name, voice],
+            "INSERT INTO rooms(name, voice, category) VALUES (?, ?, ?)",
+            params![name, voice, category],
         )?;
         Ok(())
+    }
+
+    pub fn edit_room(&self, r: &Room) -> Result<()> {
+        let sql =
+            "UPDATE rooms SET name = ?, topic = ?, category = ?, slow = ?, people = ? WHERE id = ?";
+        self.db.execute(
+            sql,
+            params![r.name, r.topic, r.category, r.slow, r.limit, r.id],
+        )?;
+        Ok(())
+    }
+
+    /// When this account last wrote in the room.
+    pub fn last_message(&self, room: u32, author: u32) -> Result<u64> {
+        let sql =
+            "SELECT time FROM messages WHERE room = ? AND author = ? ORDER BY id DESC LIMIT 1";
+        let time = self.db.query_row(sql, [room, author], |r| r.get(0));
+        Ok(time.optional()?.unwrap_or(0))
     }
 
     pub fn rename_room(&self, id: u32, name: &str) -> Result<()> {
@@ -433,12 +569,23 @@ impl Store {
         })
     }
 
+    /// Says in the first text room that somebody is new.
+    pub fn add_joined(&self, user: u32) -> Result<Option<u64>> {
+        let sql = "INSERT INTO messages(room, author, text, time, joined)
+            SELECT id, ?, 'joined the server', ?, 1 FROM rooms WHERE NOT voice ORDER BY id LIMIT 1 RETURNING id";
+        let id = self
+            .db
+            .query_row(sql, params![user, now()], |r| r.get(0))
+            .optional()?;
+        Ok(id)
+    }
+
     pub fn edit_message(&self, id: u64, text: &str) -> Result<()> {
-        self.db.execute(
-            "UPDATE messages SET text = ?, edited = 1 WHERE id = ?",
-            params![text, id],
-        )?;
-        Ok(())
+        let sql = "UPDATE messages SET text = ?, edited = 1 WHERE id = ? AND NOT joined";
+        match self.db.execute(sql, params![text, id])? {
+            0 => Err("That message cannot be edited".into()),
+            _ => Ok(()),
+        }
     }
 
     pub fn delete_message(&self, id: u64) -> Result<()> {
@@ -452,7 +599,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn react(&self, id: u64, reaction: usize, user: u32) -> Result<()> {
+    /// `reaction` is a position in `REACTIONS` or another emoji. SQLite keeps either in the same column.
+    pub fn react(&self, id: u64, reaction: impl ToSql, user: u32) -> Result<()> {
         let key = params![id, reaction, user];
         if self.db.execute(
             "DELETE FROM reactions WHERE message = ? AND reaction = ? AND user = ?",
@@ -509,7 +657,7 @@ impl Store {
     ) -> Result<Vec<Chat>> {
         let mut query = self.db.prepare_cached(&format!(
             "SELECT m.id, m.room, m.author, m.peer, m.text, m.time, m.edited, m.reply, o.author, substr(o.text, 1, 100),
-                f.id, f.name, f.size, m.pinned
+                f.id, f.name, f.size, m.pinned, m.joined
             FROM messages m LEFT JOIN messages o ON o.id = m.reply LEFT JOIN files f ON f.message = m.id
             WHERE {condition}"
         ))?;
@@ -552,11 +700,24 @@ impl Store {
                     })
                     .transpose()?,
                 reactions: Default::default(),
+                others: vec![],
+                joined: r.get(14)?,
             };
             let mut found = reactions.query([row.id])?;
             while let Some(r) = found.next()? {
-                if let Some(who) = chat.reactions.get_mut(r.get::<_, usize>(0)?) {
-                    who.push(r.get(1)?);
+                let who = r.get(1)?;
+                match r.get(0)? {
+                    Value::Integer(i) => {
+                        if let Some(all) = chat.reactions.get_mut(i as usize) {
+                            all.push(who);
+                        }
+                    }
+                    // The key of the table keeps the same emoji together.
+                    Value::Text(emoji) => match chat.others.last_mut() {
+                        Some((last, all)) if *last == emoji => all.push(who),
+                        _ => chat.others.push((emoji, vec![who])),
+                    },
+                    _ => {}
                 }
             }
             chats.push(chat);
@@ -600,6 +761,24 @@ impl Store {
         };
         Ok(query
             .query_map([me], row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many unread messages in each room mention this account.
+    // shortcut: "@ann" also counts "@anna", look at whole words if names like that are common.
+    // The name as it is written comes along because SQLite lowers only ASCII.
+    pub fn mentions(&self, me: u32) -> Result<Vec<(u32, u32)>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT m.room, COUNT(*) FROM messages m
+            LEFT JOIN reads r ON r.user = ?1 AND NOT r.direct AND r.place = m.room
+            WHERE m.room IS NOT NULL AND m.author != ?1 AND m.id > COALESCE(r.last, 0) AND (
+                instr(lower(m.text), '@' || (SELECT key FROM users WHERE id = ?1)) > 0
+                OR instr(m.text, '@' || (SELECT name FROM users WHERE id = ?1)) > 0
+                OR instr(m.text, '@everyone') > 0 OR instr(m.text, '@here') > 0)
+            GROUP BY m.room",
+        )?;
+        Ok(query
+            .query_map([me], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
 

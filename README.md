@@ -4,21 +4,28 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 
 - **Hosting inside the app**, free, encrypted, without setting anything up on most routers
 - Accounts, invite links, profile pictures and a list of all your servers
-- Text rooms and direct messages with replies, reactions, editing, deleting, search, unread counts and typing notices
-- Mentions with @, clickable links, **bold**, *italic*, `code` and code blocks, pinned messages, and a status for everyone
+- Text channels and direct messages with replies, editing, deleting, pinning, search and typing notices. Unread
+  channels light up, a red number counts mentions, and a line shows where the new messages start
+- 1906 color emoji, for messages and reactions, with a picker and `:names:`
+- Mentions with @, also @everyone and @here, clickable links, **bold**, *italic*, underlined, ~~struck~~, `code`,
+  spoilers, titles, quotes and lists
+- Profiles with a picture, a color, some words about yourself and a status. Online, Idle, Do Not Disturb or Invisible
+- Channels in categories that fold, with a topic, slow mode, and a limit of people for voice
 - Sounds for messages, mentions and people joining or leaving a call
 - File sharing up to 10 MB, with previews of pictures. Ctrl+V sends a picture from the clipboard
-- Voice rooms with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
+- Voice channels with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
 - Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
-- An owner and moderators, who create, rename and delete rooms, delete messages and ban people
+- Roles with a color and permissions, which the owner makes and gives: for channels, messages, people and the invite
+  link. Moderators have all of these permissions. They can also time people out, disconnect them and ban them
 - Six themes, any accent color, columns or floating cards, compact messages, corners and size
 - Updates itself from this repository's releases
 
 | Key | |
 | --- | --- |
-| Ctrl+K | Go to a room or person |
+| Ctrl+K | Go to a channel or person |
 | Shift+Enter | New line |
-| Tab after @ and some letters | Take the first name |
+| Tab after @ or : and some letters | Take the first name or emoji |
+| `/me`, `/spoiler`, `/nick` | Say it in italics, hide it until it is clicked, change your name |
 
 ## Host for your friends
 
@@ -64,7 +71,7 @@ The server alone needs only a C compiler: `cargo build --release --no-default-fe
 One computer runs the server, inside somebody's app or on its own. Everyone's app
 connects to it, and nobody connects to anyone else directly:
 
-    app ──┐                      ┌── accounts, rooms, messages (one database file)
+    app ──┐                      ┌── accounts, channels, messages (one database file)
     app ──┼── HTTPS ── server ───┤
     app ──┘                      └── uploaded files
 
@@ -189,6 +196,9 @@ More info, then Run anyway.
 
 ## Limits
 
+- Roles, profiles, time-outs and the like need this version on the server too. Older apps can still connect, but do not
+  show them. Once a new server has started, its database cannot be opened by an older one.
+- Emoji have color in messages, but not while you type them. Skin tones are shown without the tone.
 - Use headphones: there is no echo cancellation.
 - Sharing the sound of a screen needs Windows 10 version 2004 or newer, and is mono. Everybody can hear it, with any
   system. Without the graphics card, four cores of a server processor reached about 90 frames per
@@ -198,3 +208,9 @@ More info, then Run anyway.
 - An account is connected from one device at a time. Connecting from another ends the first connection.
 - On Wayland, push-to-talk may work only while the app's window is focused.
 - Files stay until their message is deleted. There is no limit on their total size.
+
+## Credits
+
+Emoji pictures: [Twemoji](https://github.com/jdecked/twemoji) by Twitter and others,
+[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/), scaled down and put into one sheet. Their names:
+[emoji-data](https://github.com/iamcal/emoji-data) by Cal Henderson, MIT. Font: Noto Sans, [OFL](fonts/OFL.txt).

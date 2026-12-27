@@ -1,18 +1,84 @@
 //! Links, mentions and simple formatting in messages.
-// Skipped: a Markdown library. Chat needs six of its rules, and names to mention are not part of it.
-use crate::theme::{accent, bold, card};
-use eframe::egui::{Label, RichText, Ui, vec2};
+// Skipped: a Markdown library. Chat has its own rules, like spoilers and names to mention. Marks inside marks are text.
+use crate::{
+    emoji,
+    theme::{accent, bold, card, dim, link_color},
+};
+use eframe::egui::{Color32, Frame, Hyperlink, Label, Margin, RichText, Sense, Ui, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Style {
     Plain,
     Bold,
     Italic,
+    Underline,
+    Strike,
+    /// Hidden until it is clicked.
+    Spoiler,
     Code,
     /// Code on lines of its own.
     Block,
     Link,
     Mention,
+    Emoji,
+}
+
+/// What a line starts with decides how all of it looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Line {
+    Text,
+    /// From 1, the largest, to 3.
+    Title(usize),
+    Small,
+    Quote,
+    Item,
+    Code,
+}
+
+const MARKS: [(&str, Line); 7] = [
+    ("# ", Line::Title(1)),
+    ("## ", Line::Title(2)),
+    ("### ", Line::Title(3)),
+    ("-# ", Line::Small),
+    ("> ", Line::Quote),
+    ("- ", Line::Item),
+    ("* ", Line::Item),
+];
+
+/// Cuts a message into blocks of code, and runs of lines that look the same.
+fn lines(text: &str) -> Vec<(Line, &str)> {
+    let mut all = vec![];
+    let mut rest = text;
+    loop {
+        let code = rest
+            .split_once("```")
+            .and_then(|(before, rest)| Some((before, rest.split_once("```")?)));
+        let before = code.map_or(rest, |(before, _)| before);
+        // Where the running paragraph starts, and where the line does.
+        let (mut start, mut at) = (0, 0);
+        for line in before.split('\n') {
+            let mark = MARKS.iter().find(|(m, _)| line.starts_with(m));
+            if let Some((mark, kind)) = mark.filter(|(m, _)| line.len() > m.len()) {
+                all.push((Line::Text, &before[start..at]));
+                all.push((*kind, &line[mark.len()..]));
+                start = (at + line.len() + 1).min(before.len());
+            }
+            at = (at + line.len() + 1).min(before.len());
+        }
+        all.push((Line::Text, &before[start..]));
+        let Some((_, (code, after))) = code else {
+            break;
+        };
+        all.push((Line::Code, code.trim_matches('\n')));
+        rest = after;
+    }
+    for (kind, text) in &mut all {
+        if *kind == Line::Text {
+            *text = text.trim_matches('\n');
+        }
+    }
+    all.retain(|(_, text)| !text.is_empty());
+    all
 }
 
 /// How many bytes of `text` spell `name`, whatever the case.
@@ -72,13 +138,22 @@ pub fn parse<'a>(text: &'a str, names: &[&str]) -> Vec<(Style, &'a str)> {
                 between(rest, "**").map(|t| (Style::Bold, t, t.len() + 4))
             }
             '*' if starts_word => between(rest, "*").map(|t| (Style::Italic, t, t.len() + 2)),
+            '_' if rest.starts_with("__") => {
+                between(rest, "__").map(|t| (Style::Underline, t, t.len() + 4))
+            }
+            // The names of files and variables are full of these.
+            '_' if starts_word => between(rest, "_")
+                .filter(|t| !rest[t.len() + 2..].starts_with(char::is_alphanumeric))
+                .map(|t| (Style::Italic, t, t.len() + 2)),
+            '~' => between(rest, "~~").map(|t| (Style::Strike, t, t.len() + 4)),
+            '|' => between(rest, "||").map(|t| (Style::Spoiler, t, t.len() + 4)),
             'h' if starts_word => link(rest).map(|t| (Style::Link, t, t.len())),
             '@' if starts_word => names
                 .iter()
                 .filter_map(|n| spelled(&rest[1..], n))
                 .max()
                 .map(|n| (Style::Mention, &rest[..=n], n + 1)),
-            _ => None,
+            _ => emoji::at_start(rest).map(|(_, length)| (Style::Emoji, &rest[..length], length)),
         };
         let Some((style, piece, length)) = found else {
             at += c.len_utf8();
@@ -97,9 +172,12 @@ pub fn parse<'a>(text: &'a str, names: &[&str]) -> Vec<(Style, &'a str)> {
     pieces
 }
 
+/// Mentions of everybody.
+pub const ALL: [&str; 2] = ["everyone", "here"];
+
 pub fn mentions(text: &str, name: &str) -> bool {
     text.contains('@')
-        && parse(text, &[name])
+        && parse(text, &[name, ALL[0], ALL[1]])
             .iter()
             .any(|(s, _)| *s == Style::Mention)
 }
@@ -114,45 +192,153 @@ pub fn typing_mention(draft: &str) -> Option<(usize, &str)> {
     starts_word.then_some((before.len() + 1, part))
 }
 
+/// The same for the name of an emoji after a colon. The start is the one of the colon.
+pub fn typing_emoji(draft: &str) -> Option<(usize, &str)> {
+    let (before, part) = draft.rsplit_once(':')?;
+    let named = |c: char| c.is_ascii_alphanumeric() || "_+-".contains(c);
+    let starts_word = !before.ends_with(|c: char| c.is_alphanumeric() || c == ':');
+    (starts_word && part.len() >= 2 && part.chars().all(named)).then_some((before.len(), part))
+}
+
 pub fn show(ui: &mut Ui, text: &str, names: &[&str]) {
     let pieces = parse(text, names);
-    if let [(Style::Plain, text)] = pieces[..] {
-        ui.add(Label::new(text).wrap());
+    let only_emoji = |(style, piece): &(Style, &str)| match style {
+        Style::Emoji => true,
+        _ => piece.trim().is_empty(),
+    };
+    if !pieces.is_empty() && pieces.len() < 30 && pieces.iter().all(only_emoji) {
+        return inline(ui, &pieces, |label| label, 44.0);
+    }
+    for (line, text) in lines(text) {
+        let pieces = parse(text, names);
+        let faint = dim(ui);
+        match line {
+            Line::Text => inline(ui, &pieces, |label| label, 20.0),
+            Line::Title(level) => {
+                let size = [24.0, 20.0, 17.0][level - 1];
+                let title = |label: RichText| bold(label.text()).size(size);
+                inline(ui, &pieces, title, size * 1.2);
+            }
+            Line::Small => inline(ui, &pieces, |label| label.small().color(faint), 15.0),
+            Line::Quote => {
+                let frame = Frame::new().inner_margin(Margin {
+                    left: 14,
+                    ..Margin::ZERO
+                });
+                let quote = frame.show(ui, |ui| inline(ui, &pieces, |label| label, 20.0));
+                // A little higher than the line, so that it touches the one of the next.
+                let bar = quote.response.rect.expand2(vec2(0.0, 1.0));
+                let bar = bar.with_max_x(bar.left() + 4.0);
+                ui.painter()
+                    .rect_filled(bar, 2, ui.visuals().widgets.active.bg_fill);
+            }
+            Line::Item => {
+                ui.horizontal_top(|ui| {
+                    ui.label("  •");
+                    ui.vertical(|ui| inline(ui, &pieces, |label| label, 20.0));
+                });
+            }
+            Line::Code => {
+                let frame = card(ui, 8)
+                    .fill(ui.visuals().code_bg_color)
+                    .corner_radius(4);
+                frame.show(ui, |ui| {
+                    ui.add(Label::new(RichText::new(text).monospace()).wrap());
+                });
+            }
+        }
+    }
+}
+
+/// Shows pieces of text one after the other. `look` changes those without a look of their own.
+fn inline(
+    ui: &mut Ui,
+    pieces: &[(Style, &str)],
+    look: impl Fn(RichText) -> RichText,
+    emoji_size: f32,
+) {
+    if let [(Style::Plain, text)] = pieces {
+        ui.add(Label::new(look(RichText::new(*text))).wrap());
         return;
     }
-    for part in pieces.chunk_by(|a, b| a.0 != Style::Block && b.0 != Style::Block) {
-        if let [(Style::Block, code)] = part {
-            card(ui, 8).fill(ui.visuals().code_bg_color).show(ui, |ui| {
-                ui.add(Label::new(RichText::new(*code).monospace()).wrap());
-            });
-            continue;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            for (style, piece) in part {
-                let label = RichText::new(*piece);
-                let label = match style {
-                    Style::Link => {
-                        ui.hyperlink(*piece);
-                        continue;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for (i, (style, piece)) in pieces.iter().enumerate() {
+            let label = look(RichText::new(*piece));
+            let label = match style {
+                Style::Link => {
+                    let label = label.color(link_color(ui));
+                    ui.add(Hyperlink::from_label_and_url(label, *piece));
+                    continue;
+                }
+                Style::Emoji => {
+                    if let Some(i) = emoji::whole(piece) {
+                        ui.add(emoji::image(ui, i, emoji_size))
+                            .on_hover_text(format!(":{}:", emoji::ALL[i].name()));
                     }
-                    Style::Bold => bold(*piece),
-                    Style::Italic => label.italics(),
-                    Style::Code => label.code(),
-                    Style::Mention => label
-                        .color(accent(ui))
-                        .background_color(accent(ui).gamma_multiply(0.2)),
-                    Style::Plain | Style::Block => label,
-                };
-                ui.label(label);
-            }
-        });
+                    continue;
+                }
+                Style::Spoiler => {
+                    spoiler(ui, i, label);
+                    continue;
+                }
+                Style::Bold => bold(*piece),
+                Style::Italic => label.italics(),
+                Style::Underline => label.underline(),
+                Style::Strike => label.strikethrough(),
+                Style::Code => label.code(),
+                Style::Mention => label
+                    .color(accent(ui))
+                    .background_color(accent(ui).gamma_multiply(0.2)),
+                Style::Plain | Style::Block => label,
+            };
+            ui.label(label);
+        }
+    });
+}
+
+fn spoiler(ui: &mut Ui, i: usize, label: RichText) {
+    let id = ui.id().with(("spoiler", i));
+    let shown = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let back = ui.visuals().widgets.active.bg_fill;
+    let label = match shown {
+        true => label.background_color(back.gamma_multiply(0.5)),
+        false => label.color(Color32::TRANSPARENT).background_color(back),
+    };
+    if shown {
+        ui.label(label);
+        return;
+    }
+    // Text that cannot be selected, or copying would give it away.
+    let cover = Label::new(label).selectable(false).sense(Sense::click());
+    if ui.add(cover).on_hover_text("Show the spoiler").clicked() {
+        ui.data_mut(|d| d.insert_temp(id, true));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Style::*, *};
+
+    #[test]
+    fn kinds_of_lines() {
+        let text = "a\nb\n# big\n> one\n> two\n\n- x\n#no\n# \n```\n# code\n``` end";
+        assert_eq!(
+            lines(text),
+            [
+                (Line::Text, "a\nb"),
+                (Line::Title(1), "big"),
+                (Line::Quote, "one"),
+                (Line::Quote, "two"),
+                (Line::Item, "x"),
+                (Line::Text, "#no\n# "),
+                (Line::Code, "# code"),
+                (Line::Text, " end"),
+            ]
+        );
+        assert_eq!(lines("- ä"), [(Line::Item, "ä")]);
+        assert!(lines("").is_empty() && lines("\n\n").is_empty());
+    }
 
     #[test]
     fn formatting() {
@@ -200,6 +386,23 @@ mod tests {
             ],
         );
         is("", &[]);
+        is(
+            "__a__ ~~b~~ ||c d|| _e_ snake_case_name _f_g ~ |",
+            &[
+                (Underline, "a"),
+                (Plain, " "),
+                (Strike, "b"),
+                (Plain, " "),
+                (Spoiler, "c d"),
+                (Plain, " "),
+                (Italic, "e"),
+                (Plain, " snake_case_name _f_g ~ |"),
+            ],
+        );
+        is("hi 🔥`🔥`", &[(Plain, "hi "), (Emoji, "🔥"), (Code, "🔥")]);
+        assert!(mentions("wake up @everyone", "ann"));
+        assert_eq!(typing_emoji("so :fir"), Some((3, "fir")));
+        assert!(["12:30", ":f", "a :) b", "::ab"].map(typing_emoji) == [None; 4]);
         assert!(mentions("hi @Ann!", "ann") && !mentions("hi @Bob", "ann"));
         assert_eq!(typing_mention("hi @Jo"), Some((4, "Jo")));
         assert_eq!(typing_mention("mail a@b"), None);

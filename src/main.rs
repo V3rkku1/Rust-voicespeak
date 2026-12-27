@@ -1,8 +1,9 @@
-// Skipped: async UI framework, icon files, emoji picker, connections to several servers at once.
+// Skipped: async UI framework, icon files, connections to several servers at once.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
 mod card;
+mod emoji;
 mod files;
 mod host;
 mod link;
@@ -269,6 +270,7 @@ impl App {
                         rooms,
                         dms,
                         unread,
+                        mentions,
                     }),
                     _,
                     Some(net),
@@ -290,7 +292,7 @@ impl App {
                         net.events_tx.clone(),
                         ctx.clone(),
                     );
-                    let session = Session::new(id, server, files, rooms, dms, unread);
+                    let session = Session::new(id, server, files, rooms, dms, unread, mentions);
                     session.send_mic(&Env {
                         net,
                         settings: &self.saved.settings,
@@ -326,7 +328,8 @@ impl App {
                 }
                 (Event::Msg(msg), Some(s), _) => {
                     let from_others = matches!(&msg, ServerMsg::Chat(c) if c.author != s.me);
-                    if from_others && self.saved.settings.flash && !ctx.input(|i| i.focused) {
+                    let flash = self.saved.settings.flash && !s.quiet();
+                    if from_others && flash && !ctx.input(|i| i.focused) {
                         let attention = egui::UserAttentionType::Informational;
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                             attention,
@@ -378,10 +381,11 @@ impl App {
             Want::Settings => {
                 self.settings = Some(settings::Window::new(
                     &self.saved.name,
-                    self.session.as_ref().map_or(String::new(), Session::status),
+                    self.session.as_ref().and_then(Session::me),
                     self.saved.settings.screen,
                 ))
             }
+            Want::Rename(name) => self.rename(name),
             Want::Chime(notes) => self.chime(notes),
             Want::Invite => self.inviting = true,
             Want::Quality(quality) => {
@@ -399,6 +403,16 @@ impl App {
             }
             Want::StopHosting => self.stop_hosting(),
             Want::LogOut => self.log_out(),
+        }
+    }
+
+    fn rename(&mut self, name: String) {
+        self.saved.name = name.clone();
+        if let Some(known) = self.saved.last.and_then(|i| self.saved.servers.get_mut(i)) {
+            known.name = name.clone();
+        }
+        if let Some(net) = &self.net {
+            net.send(&ClientMsg::Rename { name });
         }
     }
 
@@ -564,15 +578,11 @@ impl App {
         if let Some([old, new]) = outcome.change_password {
             net.send(&ClientMsg::ChangePassword { old, new });
         }
-        if let Some(name) = outcome.rename {
-            self.saved.name = name.clone();
-            if let Some(known) = self.saved.last.and_then(|i| self.saved.servers.get_mut(i)) {
-                known.name = name.clone();
-            }
-            net.send(&ClientMsg::Rename { name });
-        }
         if let Some(text) = outcome.status {
             net.send(&ClientMsg::SetStatus { text });
+        }
+        if let Some((bio, color)) = outcome.profile {
+            net.send(&ClientMsg::SetProfile { bio, color });
         }
         match outcome.picture {
             Some(true) => session.files.pick_avatar(),
@@ -581,6 +591,9 @@ impl App {
         }
         if outcome.close {
             self.settings = None;
+        }
+        if let Some(name) = outcome.rename {
+            self.rename(name);
         }
         if outcome.log_out {
             self.log_out();
@@ -656,7 +669,7 @@ impl App {
                 ui.add_space(4.0);
                 reach(ui, host);
             }
-            if session.role() >= Role::Moderator {
+            if session.may(MANAGE_INVITE) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Make a new link").clicked() {

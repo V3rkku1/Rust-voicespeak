@@ -147,7 +147,10 @@ impl App {
                 }
                 let name = clean_name(&name)?;
                 let hash = self.hash(password).await?;
-                self.hub().store.add_user(&name, &hash)?
+                let mut hub = self.hub();
+                let id = hub.store.add_user(&name, &hash)?;
+                hub.greet(id)?;
+                id
             }
             _ => return Err("This app does not match the server's version".into()),
         };
@@ -414,6 +417,24 @@ mod tests {
         assert!(app.enter(resume(&login)).await.is_err());
         app.hub().store.set_banned(ann, false).unwrap();
         app.hub().store.delete_login(&login.unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Everything that servers up to 0.5.1 wrote has to survive the update.
+    #[test]
+    fn old_databases_are_updated() {
+        let dir = std::env::temp_dir().join(format!("voicespeak-test-{}", store::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        store::create_version_3(&dir);
+        let store = Store::open(&dir).unwrap();
+        let ann = store.user(1).unwrap();
+        assert_eq!((&*ann.name, &*ann.status), ("Ann", "busy"));
+        assert!(ann.presence == Presence::Online && ann.badges.is_empty());
+        let chat = store.chat(1, 1).unwrap();
+        assert!(chat.text == "old" && chat.reactions[0] == [1] && !chat.joined);
+        assert_eq!(store.rooms().unwrap().len(), 6);
+        drop(store);
+        assert!(Store::open(&dir).is_ok(), "the update runs once");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

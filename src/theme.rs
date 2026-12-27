@@ -5,6 +5,7 @@ use eframe::egui::{
     Ui, Visuals, WidgetInfo, WidgetType, vec2,
 };
 use serde::{Deserialize, Serialize};
+use voicespeak::Presence;
 
 /// Name, light or not, and the colors: back, card, raised, hovered, pressed, text, dimmed text.
 /// Settings remember the position, so new ones go to the end.
@@ -105,7 +106,7 @@ impl Default for Look {
     }
 }
 
-const fn rgb(hex: u32) -> Color32 {
+pub const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
@@ -260,6 +261,121 @@ pub fn panel(ui: &Ui, margin: i8) -> Frame {
     }
 }
 
+pub fn link_color(ui: &Ui) -> Color32 {
+    match ui.visuals().dark_mode {
+        true => rgb(0x00a8fc),
+        false => rgb(0x0067c2),
+    }
+}
+
+/// A color that somebody chose for a name, or the normal one for 0.
+pub fn name_color(ui: &Ui, color: u32) -> Color32 {
+    let (raised, text) = (ui.visuals().extreme_bg_color, ui.visuals().text_color());
+    match color {
+        0 => ui.visuals().strong_text_color(),
+        color => readable(rgb(color), raised, text),
+    }
+}
+
+/// Lets somebody choose a color out of a few, or any other. 0 is none.
+pub fn choose_color(ui: &mut Ui, color: &mut u32) {
+    const SWATCHES: [u32; 10] = [
+        0, 0x1abc9c, 0x2ecc71, 0x3498db, 0x9b59b6, 0xe91e63, 0xf1c40f, 0xe67e22, 0xe74c3c, 0x607d8b,
+    ];
+    ui.horizontal(|ui| {
+        for swatch in SWATCHES {
+            let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+            let label = match swatch {
+                0 => "No color".into(),
+                color => format!("#{color:06x}"),
+            };
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::RadioButton, true, &label));
+            if swatch == 0 {
+                let stroke = Stroke::new(2.0, dim(ui));
+                let painter = ui.painter();
+                painter.rect_stroke(rect, 6, stroke, StrokeKind::Inside);
+                painter.line_segment([rect.left_bottom(), rect.right_top()], stroke);
+            } else {
+                ui.painter().rect_filled(rect, 6, rgb(swatch));
+            }
+            if *color == swatch || response.has_focus() {
+                let stroke = Stroke::new(2.0, ui.visuals().strong_text_color());
+                let painter = ui.painter();
+                painter.rect_stroke(rect.expand(3.0), 9, stroke, StrokeKind::Inside);
+            }
+            if response.on_hover_text(label).clicked() {
+                *color = swatch;
+            }
+        }
+        let [_, r, g, b] = color.to_be_bytes();
+        let mut own = [r, g, b];
+        if ui.color_edit_button_srgb(&mut own).changed() {
+            *color = u32::from_be_bytes([0, own[0], own[1], own[2]]);
+        }
+    });
+}
+
+/// A switch with its name on the left.
+pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let size = vec2(ui.available_width(), 34.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, label));
+    let visuals = ui.visuals();
+    let (font, color) = (TextStyle::Body.resolve(ui.style()), visuals.text_color());
+    let painter = ui.painter();
+    painter.text(rect.left_center(), Align2::LEFT_CENTER, label, font, color);
+    let moved = ui.ctx().animate_bool(response.id, *on);
+    let track = Rect::from_min_size(rect.right_center() - vec2(44.0, 12.0), vec2(40.0, 24.0));
+    let off = visuals.widgets.active.bg_fill;
+    let track_color = off.lerp_to_gamma(rgb(0x23a55a), moved);
+    painter.rect_filled(track, 12, track_color);
+    let knob = track.left_center() + vec2(12.0 + 16.0 * moved, 0.0);
+    painter.circle_filled(knob, 9.0, Color32::WHITE);
+    if response.has_focus() {
+        let stroke = Stroke::new(2.0, accent(ui));
+        painter.rect_stroke(track.expand(3.0), 15, stroke, StrokeKind::Inside);
+    }
+    response
+}
+
+/// One line of a menu, with its picture on the right.
+pub fn menu_item(ui: &mut Ui, label: &str, glyph: &str, color: Option<Color32>) -> bool {
+    let color = color.unwrap_or(ui.visuals().text_color());
+    let text = |t: &str| RichText::new(t).color(color);
+    let button = egui::Button::new((text(label), egui::Atom::grow(), text(glyph)))
+        .frame_when_inactive(false)
+        .corner_radius(4)
+        .min_size(vec2(ui.available_width(), 32.0));
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = 8.0;
+        ui.add(button).clicked()
+    })
+    .inner
+}
+
+/// An entry in a list of pages.
+pub fn tab(ui: &mut Ui, name: &str, selected: bool, color: Option<Color32>) -> Response {
+    let color = color.unwrap_or(match selected {
+        true => ui.visuals().strong_text_color(),
+        false => dim(ui),
+    });
+    let label = RichText::new(name).color(color);
+    let button = egui::Button::new((label, egui::Atom::grow()))
+        .fill(match selected {
+            true => ui.visuals().widgets.hovered.bg_fill,
+            false => ui.visuals().widgets.inactive.bg_fill,
+        })
+        .frame_when_inactive(selected)
+        .corner_radius(4)
+        .min_size(vec2(ui.available_width(), 34.0));
+    ui.add(button)
+}
+
 /// Black or white, whichever is easier to read on this color.
 fn on(color: Color32) -> Color32 {
     if contrast(color, Color32::BLACK) > contrast(color, Color32::WHITE) {
@@ -335,6 +451,11 @@ pub fn server(ui: &mut Ui, title: &str, hint: &str, here: bool) -> Response {
 /// Behind the white first letter of those without a picture.
 const COLORS: [u32; 6] = [0x5865f2, 0x5d6673, 0x248045, 0xa85c00, 0xda373c, 0xc2307a];
 
+/// The color of somebody who chose none.
+pub fn own_color(name: &str) -> Color32 {
+    rgb(COLORS[name.bytes().map(usize::from).sum::<usize>() % COLORS.len()])
+}
+
 pub fn paint_avatar(
     ui: &Ui,
     rect: Rect,
@@ -350,8 +471,7 @@ pub fn paint_avatar(
             .corner_radius(corner)
             .paint_at(ui, rect);
     } else {
-        let color = COLORS[name.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
-        painter.rect_filled(rect, corner, rgb(color));
+        painter.rect_filled(rect, corner, own_color(name));
         let initial = name
             .chars()
             .next()
@@ -382,17 +502,40 @@ pub fn avatar(
     rect
 }
 
-/// Whether somebody is online, on the corner of their picture. `back` is what is behind the picture.
-pub fn dot(ui: &Ui, picture: Rect, online: bool, back: Color32) {
+/// How somebody is, on the corner of their picture. `back` is what is behind the picture.
+pub fn dot(ui: &Ui, picture: Rect, presence: Option<Presence>, back: Color32) {
     let size = picture.width();
     let at = picture.right_bottom() - vec2(size, size) * 0.13;
     let radius = size * 0.15;
+    ui.painter().circle_filled(at, radius + 2.5, back);
+    paint_presence(ui, at, radius, presence, back);
+}
+
+/// `None` is offline.
+pub fn paint_presence(
+    ui: &Ui,
+    at: egui::Pos2,
+    radius: f32,
+    presence: Option<Presence>,
+    back: Color32,
+) {
     let painter = ui.painter();
-    painter.circle_filled(at, radius + 2.5, back);
-    if online {
-        painter.circle_filled(at, radius, live(ui));
-    } else {
-        painter.circle_stroke(at, radius - 1.0, (2.0, dim(ui)));
+    match presence {
+        Some(Presence::Online) => {
+            painter.circle_filled(at, radius, rgb(0x23a55a));
+        }
+        Some(Presence::Idle) => {
+            painter.circle_filled(at, radius, GOLD);
+            painter.circle_filled(at - vec2(radius, radius) * 0.45, radius * 0.75, back);
+        }
+        Some(Presence::DoNotDisturb) => {
+            painter.circle_filled(at, radius, rgb(0xf23f43));
+            let bar = Rect::from_center_size(at, vec2(radius * 1.2, radius * 0.45));
+            painter.rect_filled(bar, 1, back);
+        }
+        Some(Presence::Invisible) | None => {
+            painter.circle_stroke(at, radius * 0.75, (radius * 0.5, rgb(0x80848e)));
+        }
     }
 }
 

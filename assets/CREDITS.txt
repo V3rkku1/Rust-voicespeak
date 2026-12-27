@@ -1,0 +1,6 @@
+emoji.png: pictures from Twemoji, https://github.com/jdecked/twemoji
+Copyright Twitter, Inc and other contributors. Licensed under CC-BY 4.0, https://creativecommons.org/licenses/by/4.0/
+Changed: scaled down and put into one sheet, without skin tones.
+
+emoji.txt: names and order from emoji-data, https://github.com/iamcal/emoji-data
+Copyright (c) 2013 Cal Henderson. MIT License.
