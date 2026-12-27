@@ -7,12 +7,13 @@ use crate::{
     settings::{Settings, percent, quality},
     text,
     theme::{
-        accent, alert, avatar, card, dim, heading, icon, live, look, paint_avatar, panel, primary,
+        self, RED, accent, alert, avatar, bold, card, dim, dot, heading, icon, live, look,
+        paint_avatar, panel, primary,
     },
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Popup, PopupCloseBehavior, Rect,
-    RichText, Sense, Ui, UiBuilder, pos2, vec2,
+    self, Align, Align2, AtomExt as _, Color32, FontId, Frame, Layout, Margin, Popup,
+    PopupCloseBehavior, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, pos2, vec2,
 };
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -554,7 +555,10 @@ impl Session {
             (gap, gap)
         } else {
             let raised = visuals.extreme_bg_color;
-            let middle = card.lerp_to_gamma(raised, 0.4);
+            let middle = match self.view {
+                View::Chat(_) => card.lerp_to_gamma(raised, 0.4),
+                View::Voice(_) => back,
+            };
             (Frame::new().fill(card), Frame::new().fill(middle))
         };
         let side = |panel: egui::Panel, size| {
@@ -567,7 +571,7 @@ impl Session {
         };
         side(egui::Panel::left("rooms"), 240.0).show(ui, |ui| self.sidebar(ui, env));
         if !self.hide_people {
-            side(egui::Panel::right("people"), 210.0).show(ui, |ui| self.people_list(ui, env));
+            side(egui::Panel::right("people"), 240.0).show(ui, |ui| self.people_list(ui, env));
         }
         egui::CentralPanel::default()
             .frame(frame)
@@ -588,27 +592,31 @@ impl Session {
             .frame(Frame::new())
             .show_separator_line(false)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if self.in_call() {
                     self.call_dock(ui, env);
                 }
-                panel(ui, 10).fill(self.dock_fill(ui)).show(ui, |ui| {
+                let fill = self.dock_fill(ui);
+                panel(ui, 8).fill(fill).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let Some(me) = self.person(self.me).cloned() else {
                             return;
                         };
                         let ring = self.speaking(env, self.me).then(|| live(ui));
-                        avatar(ui, &me.name, self.picture(self.me), 34.0, ring);
+                        let picture = avatar(ui, &me.name, self.picture(self.me), 34.0, ring);
+                        dot(ui, picture, true, fill);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 2.0;
                             if icon(ui, "⚙", "Settings", None, 30.0).clicked() {
                                 self.wants.push(Want::Settings);
                             }
                             self.mic_buttons(ui, env, 30.0);
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&me.name).strong()).truncate(),
-                                );
-                            });
+                            let status = if me.status.is_empty() {
+                                "Online"
+                            } else {
+                                &me.status
+                            };
+                            two_lines(ui, bold(&me.name), status, dim(ui));
                         });
                     });
                 });
@@ -618,27 +626,25 @@ impl Session {
             ..Margin::ZERO
         });
         egui::CentralPanel::default().frame(above).show(ui, |ui| {
-            panel(ui, 12).show(ui, |ui| {
+            panel(ui, 8).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.server_menu(ui, env);
-                ui.horizontal(|ui| {
-                    let invite = primary(ui, "Invite friends");
-                    let wide = vec2(ui.available_width() - 42.0, 34.0);
-                    if ui.add_sized(wide, invite).clicked() {
-                        self.wants.push(Want::Invite);
-                    }
-                    let key = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
-                    let hint = format!(
-                        "Go to a room or person ({})",
-                        ui.ctx().format_shortcut(&key)
-                    );
-                    if icon(ui, "🔍", &hint, None, 34.0).clicked()
-                        || ui.input_mut(|i| i.consume_shortcut(&key))
-                    {
-                        self.going = Some(String::new());
-                    }
-                });
-                ui.add_space(6.0);
+                // Level with the line below the header.
+                ui.add(egui::Separator::default().spacing(4.0).grow(8.0));
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let mark = |glyph| RichText::new(glyph).color(dim(ui));
+                let [invite, go] = [mark("👤"), mark("🔍")];
+                if row(ui, invite, "Invite friends", false, None).clicked() {
+                    self.wants.push(Want::Invite);
+                }
+                let key = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+                let hint = ui.ctx().format_shortcut(&key);
+                let go = row(ui, go, "Go to a room or person", false, None).on_hover_text(hint);
+                if go.clicked() || ui.input_mut(|i| i.consume_shortcut(&key)) {
+                    self.going = Some(String::new());
+                }
+                ui.add(egui::Separator::default().spacing(16.0).grow(8.0));
                 egui::ScrollArea::vertical().show(ui, |ui| self.room_list(ui, env));
             });
         });
@@ -655,14 +661,14 @@ impl Session {
 
     /// The server's name, which opens what can be done with the server.
     fn server_menu(&mut self, ui: &mut Ui, env: &Env) {
-        let title = RichText::new(&self.server.name).size(18.0).strong();
+        let title = bold(&self.server.name).size(16.0);
         let button =
             egui::Button::new((title, egui::Atom::grow(), RichText::new("⏷").color(dim(ui))));
         let button = ui.add(
             button
                 .truncate()
                 .frame_when_inactive(false)
-                .min_size(vec2(ui.available_width(), 38.0)),
+                .min_size(vec2(ui.available_width(), 32.0)),
         );
         if button.clicked() {
             self.server_name = self.server.name.clone();
@@ -711,9 +717,10 @@ impl Session {
 
     fn room_list(&mut self, ui: &mut Ui, env: &Env) {
         let mut go = None;
-        ui.spacing_mut().item_spacing.y = 4.0;
-        for (title, voice) in [("Text", false), ("Voice", true)] {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (title, voice) in [("Text rooms", false), ("Voice rooms", true)] {
             ui.horizontal(|ui| {
+                ui.add_space(8.0);
                 heading(ui, title);
                 if self.role() >= Role::Moderator {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -729,20 +736,21 @@ impl Session {
                 };
                 let unread = self.unread.get(&Place::Room(room.id)).filter(|_| !voice);
                 let mark = RichText::new(glyph).color(dim(ui));
-                if row(ui, mark, &room.name, self.view == view, unread) {
+                if row(ui, mark, &room.name, self.view == view, unread).clicked() {
                     go = Some(view);
                 }
                 for p in self.people.iter().filter(|p| p.voice == Some(room.id)) {
                     ui.horizontal(|ui| {
-                        ui.add_space(20.0);
+                        ui.add_space(28.0);
                         avatar(
                             ui,
                             &p.name,
                             self.picture(p.id),
-                            22.0,
+                            24.0,
                             self.speaking(env, p.id).then(|| live(ui)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.0);
                             status_marks(ui, p);
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(
@@ -757,19 +765,22 @@ impl Session {
             ui.add_space(10.0);
         }
         if !self.dms.is_empty() {
-            heading(ui, "Direct messages");
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                heading(ui, "Direct messages");
+            });
         }
         for id in &self.dms {
             let view = View::Chat(Place::Dm(*id));
             let online = self.person(*id).is_some_and(|p| p.online);
-            let mark = RichText::new("•").color(if online { live(ui) } else { dim(ui) });
-            if row(
-                ui,
-                mark,
-                self.name(*id),
-                self.view == view,
-                self.unread.get(&Place::Dm(*id)),
-            ) {
+            let unread = self.unread.get(&Place::Dm(*id));
+            let space = egui::Atom::default().atom_size(vec2(24.0, 24.0));
+            let row = row(ui, space, self.name(*id), self.view == view, unread);
+            let at = row.rect.left_center() + vec2(20.0, 0.0);
+            let picture = Rect::from_center_size(at, vec2(24.0, 24.0));
+            paint_avatar(ui, picture, self.name(*id), self.picture(*id), None);
+            dot(ui, picture, online, ui.visuals().window_fill);
+            if row.clicked() {
                 go = Some(view);
             }
         }
@@ -817,7 +828,7 @@ impl Session {
             found.sort_by_key(|(_, name, _)| !name.to_lowercase().starts_with(&part));
             for (i, (glyph, name, view)) in found.into_iter().take(8).enumerate() {
                 let mark = RichText::new(glyph).color(dim(ui));
-                if row(ui, mark, name, i == 0, None) || i == 0 && enter {
+                if row(ui, mark, name, i == 0, None).clicked() || i == 0 && enter {
                     go = Some(view);
                 }
             }
@@ -912,19 +923,16 @@ impl Session {
         panel(ui, 12).fill(self.dock_fill(ui)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let place = room.map_or("Joining", |r| self.room_name_of(r)).to_string();
+                let (title, place) = match room {
+                    Some(r) => ("Voice connected", self.room_name_of(r).to_string()),
+                    None => ("Joining", String::new()),
+                };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let red = Some(alert(ui));
-                    if icon(ui, "📞", "Leave voice", red, 30.0).clicked() {
+                    if icon(ui, "📞", "Leave voice", None, 30.0).clicked() {
                         self.leave_voice(env);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("In {place}"))
-                                .strong()
-                                .color(live(ui)),
-                        );
-                    });
+                    let title = bold(title).color(live(ui));
+                    two_lines(ui, title, &place, dim(ui));
                 });
             });
             let sharer = self
@@ -934,6 +942,7 @@ impl Session {
             if let (Some(sharer), Some(room)) = (sharer, room)
                 && self.view != View::Voice(room)
             {
+                ui.add_space(8.0);
                 let label = format!("Watch {}'s screen", sharer.name);
                 if ui
                     .add(
@@ -967,7 +976,7 @@ impl Session {
                         {
                             continue;
                         }
-                        heading(ui, &format!("{title}, {}", people.len()));
+                        heading(ui, &format!("{title} — {}", people.len()));
                         for p in people {
                             self.person_row(ui, env, &p, &mut write_to);
                         }
@@ -992,9 +1001,10 @@ impl Session {
         let detail = place.as_deref().or(status).or(role);
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
+        let mut back = ui.visuals().window_fill;
         if row.hovered() || row.has_focus() {
-            ui.painter()
-                .rect_filled(rect, 10, ui.visuals().extreme_bg_color);
+            back = ui.visuals().extreme_bg_color;
+            ui.painter().rect_filled(rect, 8, back);
         }
         let inside = UiBuilder::new()
             .max_rect(rect.shrink2(vec2(6.0, 4.0)))
@@ -1005,17 +1015,12 @@ impl Session {
         }
         ui.style_mut().interaction.selectable_labels = false;
         let ring = self.speaking(env, p.id).then(|| live(&ui));
-        avatar(&mut ui, &p.name, self.picture(p.id), 30.0, ring);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(if detail.is_some() { 0.0 } else { 7.0 });
-            let you = if p.id == self.me { " (you)" } else { "" };
-            ui.add(egui::Label::new(format!("{}{you}", p.name)).truncate());
-            if let Some(detail) = detail {
-                let color = if place.is_some() { live(ui) } else { dim(ui) };
-                ui.add(egui::Label::new(RichText::new(detail).small().color(color)).truncate());
-            }
-        });
+        let picture = avatar(&mut ui, &p.name, self.picture(p.id), 32.0, ring);
+        dot(&ui, picture, p.online, back);
+        let you = if p.id == self.me { " (you)" } else { "" };
+        let color = if place.is_some() { live(&ui) } else { dim(&ui) };
+        let name = RichText::new(format!("{}{you}", p.name));
+        two_lines(&mut ui, name, detail.unwrap_or_default(), color);
         if p.id == self.me {
             return;
         }
@@ -1026,7 +1031,7 @@ impl Session {
                 ui.horizontal(|ui| {
                     avatar(ui, &p.name, self.picture(p.id), 40.0, None);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&p.name).size(18.0).strong());
+                        ui.label(bold(&p.name).size(18.0));
                         ui.label(
                             RichText::new(role.unwrap_or("Member"))
                                 .small()
@@ -1077,17 +1082,19 @@ impl Session {
         &mut self,
         ui: &mut Ui,
         env: &Env,
-        title: String,
+        (mark, title): (&str, String),
         room: Option<u32>,
         add: impl FnOnce(&mut Self, &mut Ui),
     ) {
-        let header = panel(ui, 12).fill(ui.visuals().window_fill);
-        header.show(ui, |ui| {
+        let header = panel(ui, 8).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                ui.label(RichText::new(title).size(19.0).strong());
+                ui.add_space(8.0);
+                ui.label(RichText::new(mark).size(20.0).color(dim(ui)));
+                ui.label(bold(title).size(16.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    add(self, ui);
                     let label = if self.hide_people {
                         "Show people"
                     } else {
@@ -1099,10 +1106,14 @@ impl Session {
                     if let Some(id) = room.filter(|_| self.role() >= Role::Moderator) {
                         self.room_menu(ui, env, id);
                     }
-                    add(self, ui);
                 });
             });
         });
+        if !look(ui).floating {
+            let rect = header.response.rect;
+            let line = (1.0, ui.visuals().panel_fill);
+            ui.painter().hline(rect.x_range(), rect.bottom(), line);
+        }
     }
 
     fn room_menu(&mut self, ui: &mut Ui, env: &Env, id: u32) {
@@ -1158,13 +1169,15 @@ impl Session {
             self.unread.remove(&place);
         }
         let (title, room) = match place {
-            Place::Room(id) => (format!("# {}", self.room_name_of(id)), Some(id)),
-            Place::Dm(peer) => (self.name(peer).to_string(), None),
+            Place::Room(id) => (("#", self.room_name_of(id).to_string()), Some(id)),
+            Place::Dm(peer) => (("@", self.name(peer).to_string()), None),
         };
         self.header(ui, env, title, room, |s, ui| {
+            // Leaves space for the buttons in a small window.
+            let width = (ui.available_width() - 150.0).clamp(60.0, 170.0);
             let search = egui::TextEdit::singleline(&mut s.search)
                 .hint_text("🔍 Search")
-                .desired_width(170.0)
+                .desired_width(width)
                 .char_limit(100);
             if ui.add(search.margin(Margin::symmetric(10, 7))).changed() {
                 s.found.clear();
@@ -1186,16 +1199,17 @@ impl Session {
                 }
             }
         });
-        let margin = if look(ui).floating { 0 } else { 12 };
+        let floating = look(ui).floating;
+        let margin = if floating { 0 } else { 16 };
         egui::Panel::bottom("composer")
-            .frame(Frame::new().inner_margin(Margin::symmetric(margin, margin)))
+            .frame(Frame::new().inner_margin(Margin::symmetric(margin, 4)))
             .show_separator_line(false)
             .show(ui, |ui| self.composer(ui, env, place));
         let mut action = None;
         egui::CentralPanel::default()
-            .frame(Frame::new().outer_margin(Margin::symmetric(0, 8)))
+            .frame(Frame::new().outer_margin(Margin::symmetric(0, if floating { 8 } else { 0 })))
             .show(ui, |ui| {
-                panel(ui, 10).show(ui, |ui| {
+                panel(ui, if floating { 8 } else { 0 }).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     let searching = self.searching();
                     let area = egui::ScrollArea::vertical()
@@ -1254,7 +1268,7 @@ impl Session {
     }
 
     fn messages(&self, ui: &mut Ui, place: Place, action: &mut Option<Action>) {
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
         let searching = self.searching();
         let chats = if searching {
             &self.found
@@ -1267,6 +1281,14 @@ impl Session {
                     *action = Some(Action::Older);
                 }
             });
+        }
+        // The newest messages are next to the input, so what is left of the height goes above.
+        let used_id = ui.id().with("used");
+        let used: f32 = ui.data(|d| d.get_temp(used_id)).unwrap_or(f32::INFINITY);
+        ui.add_space((ui.clip_rect().height() - used).max(0.0));
+        let top = ui.cursor().top();
+        if !searching && self.complete.contains(&place) {
+            self.beginning(ui, place);
         }
         let mut last: Option<&Chat> = None;
         let compact = look(ui).compact;
@@ -1282,12 +1304,12 @@ impl Session {
             last = Some(chat);
             ui.add_space(match (follows, compact) {
                 (true, _) => 0.0,
-                (_, true) => 2.0,
-                _ => 8.0,
+                (_, true) => 4.0,
+                _ => 14.0,
             });
             let background = ui.painter().add(egui::Shape::Noop);
             let row = Frame::new()
-                .inner_margin(Margin::symmetric(8, 3))
+                .inner_margin(Margin::symmetric(16, 2))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     self.message(ui, chat, follows, &names, action);
@@ -1295,27 +1317,70 @@ impl Session {
             let rect = row.response.rect;
             let hovered = ui.rect_contains_pointer(rect);
             let fill = if text::mentions(&chat.text, me) {
-                accent(ui).gamma_multiply(0.15)
+                let bar = rect.with_max_x(rect.left() + 2.0);
+                ui.painter().rect_filled(bar, 0, theme::GOLD);
+                theme::GOLD.gamma_multiply(0.1)
             } else if hovered {
                 ui.visuals().extreme_bg_color.gamma_multiply(0.5)
             } else {
                 Color32::TRANSPARENT
             };
             ui.painter()
-                .set(background, egui::Shape::rect_filled(rect, 8, fill));
+                .set(background, egui::Shape::rect_filled(rect, 0, fill));
             if hovered {
                 self.toolbar(ui, rect, chat, action);
             }
         }
-        if chats.is_empty() {
-            let text = match (searching, self.complete.contains(&place)) {
+        if chats.is_empty() && (searching || !self.complete.contains(&place)) {
+            let text = match searching {
                 _ if self.pins => "Nothing is pinned here",
-                (true, _) => "Nothing found",
-                (false, true) => "No messages here yet. Say hello",
-                (false, false) => "Loading",
+                true => "Nothing found",
+                false => "Loading",
             };
-            ui.label(RichText::new(text).color(dim(ui)));
+            ui.vertical_centered(|ui| ui.label(RichText::new(text).color(dim(ui))));
         }
+        ui.add_space(16.0);
+        let now = ui.cursor().top() - top;
+        if (now - used).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(used_id, now));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// What is above the first message of a conversation.
+    fn beginning(&self, ui: &mut Ui, place: Place) {
+        let (title, text) = match place {
+            Place::Room(id) => {
+                let name = self.room_name_of(id);
+                let text = format!("This is the start of the #{name} room.");
+                (format!("Welcome to #{name}!"), text)
+            }
+            Place::Dm(peer) => {
+                let name = self.name(peer);
+                let text = format!("This is the start of your messages with {name}.");
+                (name.into(), text)
+            }
+        };
+        let frame = Frame::new().inner_margin(Margin::symmetric(16, 8));
+        frame.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            match place {
+                Place::Room(_) => {
+                    let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
+                    let fill = ui.visuals().widgets.active.bg_fill;
+                    let center = Align2::CENTER_CENTER;
+                    let font = FontId::proportional(42.0);
+                    let painter = ui.painter();
+                    painter.circle_filled(rect.center(), 34.0, fill);
+                    painter.text(rect.center(), center, "#", font, ui.visuals().text_color());
+                }
+                Place::Dm(peer) => {
+                    avatar(ui, self.name(peer), self.picture(peer), 68.0, None);
+                }
+            }
+            ui.label(bold(title).size(28.0));
+            ui.label(RichText::new(text).color(dim(ui)));
+        });
     }
 
     fn message(
@@ -1326,7 +1391,8 @@ impl Session {
         names: &[&str],
         action: &mut Option<Action>,
     ) {
-        let picture = if look(ui).compact { 22.0 } else { 38.0 };
+        const GAP: f32 = 16.0;
+        let picture = if look(ui).compact { 22.0 } else { 40.0 };
         if let Some(reply) = &chat.reply {
             let quote = match &reply.original {
                 Some((author, text)) if text.is_empty() => {
@@ -1338,25 +1404,35 @@ impl Session {
                 None => "a deleted message".into(),
             };
             ui.horizontal(|ui| {
-                ui.add_space(picture + 8.0);
-                ui.add(
-                    egui::Label::new(RichText::new(format!("↩ {quote}")).small().color(dim(ui)))
-                        .truncate(),
-                );
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(picture + GAP);
+                let quote = RichText::new(quote).small().color(dim(ui));
+                let quote = ui.add(egui::Label::new(quote).truncate()).rect;
+                // From the picture up to the quote.
+                let corner = quote.left_center() - vec2(GAP + picture / 2.0, 0.0);
+                let line = vec![
+                    pos2(corner.x, quote.bottom()),
+                    corner,
+                    quote.left_center() - vec2(4.0, 0.0),
+                ];
+                let stroke = egui::Stroke::new(2.0, ui.visuals().widgets.active.bg_fill);
+                ui.painter().line(line, stroke);
             });
         }
         let author = self.name(chat.author);
         ui.horizontal_top(|ui| {
+            let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing, vec2(0.0, 0.0));
             if follows {
-                ui.add_space(picture + 8.0);
+                ui.add_space(picture);
             } else {
                 avatar(ui, author, self.picture(chat.author), picture, None);
             }
+            ui.add_space(GAP);
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing = vec2(spacing.x, 2.0);
                 if !follows {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(author).strong());
+                        ui.label(bold(author));
                         ui.label(RichText::new(ago(chat.time)).small().color(dim(ui)));
                     });
                 }
@@ -1448,7 +1524,9 @@ impl Session {
         let width = count as f32 * 28.0 + 4.0;
         let top = row.top() + (row.height() - 32.0).min(0.0) / 2.0;
         let rect = Rect::from_min_size(pos2(row.right() - width - 6.0, top), vec2(width, 32.0));
-        ui.painter().rect_filled(rect, 10, ui.visuals().window_fill);
+        let (fill, border) = (ui.visuals().window_fill, ui.visuals().window_stroke);
+        let inside = egui::StrokeKind::Inside;
+        ui.painter().rect(rect, 8, fill, border, inside);
         let layout = Layout::left_to_right(Align::Center);
         let mut ui = ui.new_child(UiBuilder::new().max_rect(rect.shrink(2.0)).layout(layout));
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1515,48 +1593,52 @@ impl Session {
         let suggesting = self.suggest_names(ui, place);
         let hint = match place {
             Place::Room(id) => format!("Message #{}", self.room_name_of(id)),
-            Place::Dm(peer) => format!("Message {}", self.name(peer)),
+            Place::Dm(peer) => format!("Message @{}", self.name(peer)),
         };
-        ui.horizontal_top(|ui| {
-            let editing = self.editing.is_some();
-            if ui
-                .add_enabled_ui(!editing, |ui| {
-                    // The top alignment would move the picture inside the button too.
-                    ui.horizontal(|ui| icon(ui, "📎", "Attach a file", None, 44.0).clicked())
-                        .inner
-                })
-                .inner
-            {
-                self.files.pick();
-            }
-            let draft = self.drafts.entry(place).or_default();
-            let new_line = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
-            let edit = egui::TextEdit::multiline(draft)
-                .id("draft".into())
-                .hint_text(hint)
-                .char_limit(MAX_TEXT)
-                .desired_rows(1)
-                .return_key(new_line)
-                // Otherwise Tab would also go to the next button.
-                .lock_focus(suggesting)
-                .margin(Margin::symmetric(16, 13))
-                .desired_width(f32::INFINITY);
-            let area = egui::ScrollArea::vertical().max_height(170.0);
-            let edit = area.show(ui, |ui| ui.add(edit)).inner;
-            if edit.changed()
-                && !editing
-                && self
-                    .typing_sent
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-            {
-                self.typing_sent = Some(Instant::now());
-                env.net.send(&ClientMsg::Typing { place });
-            }
-            let enter =
-                |i: &egui::InputState| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift;
-            if edit.has_focus() && ui.input(enter) {
-                self.submit(env, place);
-            }
+        let bar = card(ui, 6).fill(ui.visuals().extreme_bg_color);
+        bar.corner_radius(8).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let editing = self.editing.is_some();
+                if ui
+                    .add_enabled_ui(!editing, |ui| {
+                        // The top alignment would move the picture inside the button too.
+                        ui.horizontal(|ui| icon(ui, "📎", "Attach a file", None, 32.0).clicked())
+                            .inner
+                    })
+                    .inner
+                {
+                    self.files.pick();
+                }
+                let draft = self.drafts.entry(place).or_default();
+                let new_line =
+                    egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+                let edit = egui::TextEdit::multiline(draft)
+                    .id("draft".into())
+                    .hint_text(hint)
+                    .char_limit(MAX_TEXT)
+                    .desired_rows(1)
+                    .return_key(new_line)
+                    // Otherwise Tab would also go to the next button.
+                    .lock_focus(suggesting)
+                    .frame(Frame::new().inner_margin(Margin::symmetric(4, 6)))
+                    .desired_width(f32::INFINITY);
+                let area = egui::ScrollArea::vertical().max_height(170.0);
+                let edit = area.show(ui, |ui| ui.add(edit)).inner;
+                if edit.changed()
+                    && !editing
+                    && self
+                        .typing_sent
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                {
+                    self.typing_sent = Some(Instant::now());
+                    env.net.send(&ClientMsg::Typing { place });
+                }
+                let enter =
+                    |i: &egui::InputState| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift;
+                if edit.has_focus() && ui.input(enter) {
+                    self.submit(env, place);
+                }
+            })
         });
         let typing = |p: &&Person| self.typing.get(&p.id).is_some_and(|(at, _)| *at == place);
         let names: Vec<_> = self
@@ -1567,8 +1649,8 @@ impl Session {
             .collect();
         let text = match names[..] {
             [] => String::new(),
-            [name] => format!("{name} is typing"),
-            _ => format!("{} are typing", names.join(", ")),
+            [name] => format!("{name} is typing…"),
+            _ => format!("{} are typing…", names.join(", ")),
         };
         ui.add(egui::Label::new(RichText::new(text).small().color(dim(ui))).truncate());
     }
@@ -1642,7 +1724,7 @@ impl Session {
     }
 
     fn voice_view(&mut self, ui: &mut Ui, env: &Env, room: u32) {
-        let title = format!("🔊 {}", self.room_name_of(room));
+        let title = ("🔊", self.room_name_of(room).to_string());
         let speed = self.share.as_mut().map(|s| s.speed().to_string());
         self.header(ui, env, title, Some(room), |_, ui| {
             if let Some(speed) = speed {
@@ -1691,8 +1773,12 @@ impl Session {
                             self.pick_screen(env)
                         }
                     }
-                    let red = Some(alert(ui));
-                    if icon(ui, "📞", "Leave voice", red, 44.0).clicked() {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    for state in [&mut widgets.inactive, &mut widgets.hovered] {
+                        state.weak_bg_fill = RED;
+                    }
+                    let white = Some(Color32::WHITE);
+                    if icon(ui, "📞", "Leave voice", white, 44.0).clicked() {
                         self.leave_voice(env);
                     }
                 });
@@ -1737,7 +1823,7 @@ impl Session {
                     .on_hover_text("Click to enlarge, double-click for full screen");
             }
             let speaking = self.speaking(env, p.id);
-            ui.painter().rect_filled(rect, 16, ui.visuals().window_fill);
+            ui.painter().rect_filled(rect, 8, ui.visuals().window_fill);
             if let Some(screen) = self.screens.get(&p.id) {
                 let inside = rect.shrink(6.0);
                 let size = screen.size_vec2();
@@ -1753,7 +1839,7 @@ impl Session {
             if speaking || focused {
                 let color = if speaking { live(ui) } else { accent(ui) };
                 ui.painter()
-                    .rect_stroke(rect, 16, (2.5, color), egui::StrokeKind::Inside);
+                    .rect_stroke(rect, 8, (2.5, color), egui::StrokeKind::Inside);
             }
             let mark = if p.deaf {
                 " 🎧"
@@ -1809,7 +1895,7 @@ impl Session {
         }
         let modal = egui::Modal::new("picker".into()).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.label(RichText::new("Share your screen").size(20.0).strong());
+            ui.label(bold("Share your screen").size(20.0));
             for (i, screen) in self.picker.iter().enumerate() {
                 ui.selectable_value(&mut self.picked, i, &screen.label);
             }
@@ -1881,13 +1967,10 @@ impl Session {
         };
         let modal = egui::Modal::new("ask".into()).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.label(RichText::new(question).size(18.0).strong());
+            ui.label(bold(question).size(18.0));
             ui.label(detail);
             ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new(yes).strong().color(alert(ui)))
-                    .clicked()
-                {
+                if ui.button(bold(yes).color(alert(ui))).clicked() {
                     env.net.send(&msg);
                     self.ask = None;
                 }
@@ -1947,23 +2030,65 @@ impl Session {
     }
 }
 
-/// One line of the sidebar. True when clicked.
-fn row(ui: &mut Ui, mark: RichText, name: &str, selected: bool, unread: Option<&u32>) -> bool {
+/// One line of the sidebar.
+fn row<'a>(
+    ui: &mut Ui,
+    mark: impl Into<egui::Atom<'a>>,
+    name: &str,
+    selected: bool,
+    unread: Option<&u32>,
+) -> egui::Response {
     let label = match (selected, unread) {
-        (true, _) => RichText::new(name).strong().color(accent(ui)),
-        (false, Some(_)) => RichText::new(name).strong(),
-        (false, None) => RichText::new(name).color(dim(ui)),
+        (_, Some(_)) => bold(name),
+        (true, _) => RichText::new(name).strong(),
+        _ => RichText::new(name).color(dim(ui)),
     };
-    let badge = RichText::new(unread.map_or(String::new(), |n| n.to_string()))
-        .strong()
-        .color(accent(ui));
-    let button = egui::Button::new((mark, label, egui::Atom::grow(), badge)).selected(selected);
-    ui.add(
-        button
-            .frame_when_inactive(selected)
-            .min_size(vec2(ui.available_width(), 34.0)),
-    )
-    .clicked()
+    let count = unread.map(|n| {
+        let font = FontId::proportional(12.0);
+        ui.painter()
+            .layout_no_wrap(n.to_string(), font, Color32::WHITE)
+    });
+    let badge = count
+        .as_ref()
+        .map_or(0.0, |c| (c.size().x + 10.0).max(18.0));
+    let space = egui::Atom::default().atom_size(vec2(badge, 0.0));
+    let button = egui::Button::new((mark.into(), label, egui::Atom::grow(), space))
+        .fill(match selected {
+            true => ui.visuals().widgets.hovered.bg_fill,
+            false => ui.visuals().widgets.inactive.bg_fill,
+        })
+        .corner_radius(8)
+        .gap(8.0)
+        .truncate()
+        .frame_when_inactive(selected)
+        .min_size(vec2(ui.available_width(), 32.0));
+    ui.spacing_mut().button_padding.x = 8.0;
+    let row = ui.add(button);
+    if let Some(count) = count {
+        let at = row.rect.right_center() - vec2(8.0 + badge / 2.0, 0.0);
+        let pill = Rect::from_center_size(at, vec2(badge, 18.0));
+        ui.painter().rect_filled(pill, 9, RED);
+        let text = Align2::CENTER_CENTER.anchor_size(at, count.size());
+        ui.painter().galley(text.min, count, Color32::WHITE);
+    }
+    row
+}
+
+/// A name and a smaller line below it, if there is one. Both are cut off where the space ends.
+fn two_lines(ui: &mut Ui, name: RichText, detail: &str, color: Color32) {
+    let mut height = ui.text_style_height(&TextStyle::Body);
+    if !detail.is_empty() {
+        height += ui.text_style_height(&TextStyle::Small);
+    }
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add(egui::Label::new(name).truncate());
+        if !detail.is_empty() {
+            let detail = RichText::new(detail).small().color(color);
+            ui.add(egui::Label::new(detail).truncate());
+        }
+    });
 }
 
 /// Sliders for how loud somebody is for this user.
@@ -1993,7 +2118,8 @@ fn status_marks(ui: &mut Ui, p: &Person) {
         }
     }
     if p.sharing {
-        ui.label(RichText::new("🖥").small().color(live(ui)))
+        let live = bold(" LIVE ").size(10.0).color(Color32::WHITE);
+        ui.label(live.background_color(RED))
             .on_hover_text("Sharing a screen");
     }
 }

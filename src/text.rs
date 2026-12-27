@@ -1,7 +1,7 @@
 //! Links, mentions and simple formatting in messages.
 // Skipped: a Markdown library. Chat needs six of its rules, and names to mention are not part of it.
-use crate::theme::{accent, card};
-use eframe::egui::{Label, RichText, Stroke, Ui, text_selection::LabelSelectionState, vec2};
+use crate::theme::{accent, bold, card};
+use eframe::egui::{Label, RichText, Ui, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Style {
@@ -114,15 +114,6 @@ pub fn typing_mention(draft: &str) -> Option<(usize, &str)> {
     starts_word.then_some((before.len() + 1, part))
 }
 
-/// The font has no bold letters, so draw them twice, a little apart.
-fn bold(ui: &mut Ui, text: RichText) {
-    let (at, galley, response) = Label::new(text.strong()).layout_in_ui(ui);
-    let color = ui.visuals().strong_text_color();
-    ui.painter()
-        .galley(at + vec2(0.6, 0.0), galley.clone(), color);
-    LabelSelectionState::label_text_selection(ui, &response, at, galley, color, Stroke::NONE);
-}
-
 pub fn show(ui: &mut Ui, text: &str, names: &[&str]) {
     let pieces = parse(text, names);
     if let [(Style::Plain, text)] = pieces[..] {
@@ -145,13 +136,12 @@ pub fn show(ui: &mut Ui, text: &str, names: &[&str]) {
                         ui.hyperlink(*piece);
                         continue;
                     }
-                    Style::Bold => {
-                        bold(ui, label);
-                        continue;
-                    }
+                    Style::Bold => bold(*piece),
                     Style::Italic => label.italics(),
                     Style::Code => label.code(),
-                    Style::Mention => label.strong().color(accent(ui)),
+                    Style::Mention => label
+                        .color(accent(ui))
+                        .background_color(accent(ui).gamma_multiply(0.2)),
                     Style::Plain | Style::Block => label,
                 };
                 ui.label(label);

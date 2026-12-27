@@ -129,7 +129,7 @@ impl Window {
         let modal = egui::Modal::new("settings".into()).show(ctx, |ui| {
             ui.set_width(620.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Settings").size(22.0).strong());
+                ui.label(theme::bold("Settings").size(20.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     outcome.close = icon(ui, "✖", "Close settings", None, 30.0).clicked();
                 });

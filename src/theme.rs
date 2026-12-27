@@ -1,12 +1,14 @@
 //! Colors and the few widgets egui does not have.
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Frame, Id, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, Style, TextureHandle, Theme, Ui, Visuals, WidgetInfo, WidgetType, vec2,
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Id,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, Style, TextStyle, TextureHandle, Theme,
+    Ui, Visuals, WidgetInfo, WidgetType, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 /// Name, light or not, and the colors: back, card, raised, hovered, pressed, text, dimmed text.
-pub const THEMES: [(&str, bool, [u32; 7]); 5] = [
+/// Settings remember the position, so new ones go to the end.
+pub const THEMES: [(&str, bool, [u32; 7]); 6] = [
     (
         "Ash",
         false,
@@ -42,9 +44,17 @@ pub const THEMES: [(&str, bool, [u32; 7]); 5] = [
             0xe9e2db, 0xfaf6f1, 0xe0d6cc, 0xd5c9bd, 0xc8baad, 0x2c2422, 0x6c5f5a,
         ],
     ),
+    (
+        "Charcoal",
+        false,
+        [
+            0x1e1f22, 0x2b2d31, 0x383a40, 0x404249, 0x4e5058, 0xdbdee1, 0x949ba4,
+        ],
+    ),
 ];
 
-pub const ACCENTS: [(&str, [u8; 3]); 6] = [
+pub const ACCENTS: [(&str, [u8; 3]); 7] = [
+    ("Blurple", [88, 101, 242]),
     ("Ember", [255, 148, 92]),
     ("Moss", [158, 206, 112]),
     ("Lagoon", [92, 206, 200]),
@@ -65,17 +75,32 @@ pub struct Look {
     pub floating: bool,
     /// Smaller pictures and gaps in conversations.
     pub compact: bool,
+    /// Missing in files from before `refresh`.
+    #[serde(default)]
+    refreshed: bool,
+}
+
+impl Look {
+    /// Moves those who never chose colors from the old defaults to the new ones, once.
+    pub fn refresh(&mut self) {
+        let refreshed = std::mem::replace(&mut self.refreshed, true);
+        if !refreshed && (self.theme, self.accent) == (0, [255, 148, 92]) {
+            let new = Self::default();
+            (self.theme, self.accent) = (new.theme, new.accent);
+        }
+    }
 }
 
 impl Default for Look {
     fn default() -> Self {
         Self {
-            theme: 0,
+            theme: 5,
             accent: ACCENTS[0].1,
             zoom: 1.0,
             rounding: 16,
             floating: false,
             compact: false,
+            refreshed: true,
         }
     }
 }
@@ -99,6 +124,31 @@ fn readable(color: Color32, back: Color32, text: Color32) -> Color32 {
         .into_iter()
         .find(|c| contrast(*c, back) >= 4.5)
         .unwrap_or(text)
+}
+
+/// Text gets its weight from the font, because egui's `strong` only changes the color.
+// Skipped: semibold and italic files, half a megabyte each.
+pub fn fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut bold = fonts.families[&FontFamily::Proportional].clone();
+    bold.insert(0, "bold".into());
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    let regular = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
+    regular.insert(0, "regular".into());
+    let files: [(&str, &[u8]); 2] = [
+        ("regular", include_bytes!("../fonts/NotoSans-Regular.ttf")),
+        ("bold", include_bytes!("../fonts/NotoSans-Bold.ttf")),
+    ];
+    for (name, file) in files {
+        let data = FontData::from_static(file);
+        fonts.font_data.insert(name.into(), data.into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+pub fn bold(text: impl Into<String>) -> RichText {
+    let family = FontFamily::Name("bold".into());
+    RichText::new(text).family(family).strong()
 }
 
 /// The settings in use, for the parts that egui's own style cannot express.
@@ -127,8 +177,12 @@ pub fn apply(ctx: &egui::Context, look: &Look) {
     s.spacing.button_padding = vec2(12.0, 7.0);
     s.spacing.slider_width = 180.0;
     s.spacing.menu_margin = egui::Margin::same(12);
-    for font in s.text_styles.values_mut() {
-        font.size *= 1.12;
+    for (style, font) in &mut s.text_styles {
+        font.size = match style {
+            TextStyle::Small => 12.0,
+            TextStyle::Heading => 20.0,
+            _ => 15.0,
+        };
     }
     let v = &mut s.visuals;
     v.panel_fill = back;
@@ -142,7 +196,7 @@ pub fn apply(ctx: &egui::Context, look: &Look) {
     v.selection.bg_fill = accent.gamma_multiply(0.25);
     v.selection.stroke = Stroke::new(1.0, accent);
     v.slider_trailing_fill = true;
-    v.warn_fg_color = if light { rgb(0x1d7a4c) } else { rgb(0x7ed6a5) };
+    v.warn_fg_color = if light { rgb(0x1d7a4c) } else { rgb(0x2dc770) };
     v.error_fg_color = if light { rgb(0xb3261e) } else { rgb(0xff7a7a) };
     let w = &mut v.widgets;
     for (state, fill) in [
@@ -156,7 +210,7 @@ pub fn apply(ctx: &egui::Context, look: &Look) {
         state.bg_fill = fill;
         state.bg_stroke = Stroke::NONE;
         state.fg_stroke.color = text;
-        state.corner_radius = CornerRadius::same(look.rounding * 5 / 8);
+        state.corner_radius = CornerRadius::same(look.rounding / 2);
     }
     w.noninteractive.bg_stroke = Stroke::new(1.0, raised);
     ctx.set_theme(theme);
@@ -169,6 +223,15 @@ pub fn dim(ui: &Ui) -> Color32 {
 pub fn accent(ui: &Ui) -> Color32 {
     ui.visuals().hyperlink_color
 }
+/// The accent as it was chosen, for shapes. Text on it takes its color from `on`.
+fn fill(ui: &Ui) -> Color32 {
+    let [r, g, b] = look(ui).accent;
+    Color32::from_rgb(r, g, b)
+}
+/// Behind white text: hanging up, counts of unread messages, shared screens.
+pub const RED: Color32 = rgb(0xda373c);
+/// Behind messages that mention the user.
+pub const GOLD: Color32 = rgb(0xf0b232);
 /// "Connected" and "speaking".
 pub fn live(ui: &Ui) -> Color32 {
     ui.visuals().warn_fg_color
@@ -185,7 +248,7 @@ pub fn card(ui: &Ui, margin: i8) -> Frame {
 }
 
 pub fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).small().strong().color(dim(ui)));
+    ui.label(bold(text).small().color(dim(ui)));
 }
 
 /// A part of the window: a card of its own, or see-through when the columns touch.
@@ -199,9 +262,8 @@ pub fn panel(ui: &Ui, margin: i8) -> Frame {
 
 /// Black or white, whichever is easier to read on this color.
 fn on(color: Color32) -> Color32 {
-    let dark = rgb(0x141113);
-    if contrast(color, dark) > contrast(color, Color32::WHITE) {
-        dark
+    if contrast(color, Color32::BLACK) > contrast(color, Color32::WHITE) {
+        Color32::BLACK
     } else {
         Color32::WHITE
     }
@@ -209,42 +271,43 @@ fn on(color: Color32) -> Color32 {
 
 /// Corners of pictures and round buttons: from square to a circle.
 fn corner(ui: &Ui, size: f32) -> f32 {
-    size * look(ui).rounding as f32 / 48.0
+    size * (look(ui).rounding as f32 / 32.0).min(0.5)
 }
 
 /// The one important action in view.
 pub fn primary(ui: &Ui, text: &str) -> egui::Button<'static> {
-    let on_accent = on(accent(ui));
-    egui::Button::new(RichText::new(text).strong().color(on_accent)).fill(accent(ui))
+    let fill = fill(ui);
+    egui::Button::new(bold(text).color(on(fill))).fill(fill)
 }
 
-/// A picture button. `label` is its tooltip and its name for screen readers.
+/// A picture button. Only large ones have a background all the time. `label` is its tooltip and its name for screen readers.
 pub fn icon(ui: &mut Ui, glyph: &str, label: &str, color: Option<Color32>, size: f32) -> Response {
     let color = color.unwrap_or(ui.visuals().text_color());
     let text = RichText::new(glyph).size(size * 0.6).color(color);
     ui.spacing_mut().button_padding = vec2(0.0, 0.0);
-    let corner = corner(ui, size);
-    let response = ui.add(
-        egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow()))
-            .gap(0.0)
-            .min_size(vec2(size, size))
-            .corner_radius(corner),
-    );
+    let large = size > 32.0;
+    let button = egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow()))
+        .gap(0.0)
+        .min_size(vec2(size, size))
+        .corner_radius(if large { corner(ui, size) } else { 6.0 })
+        .frame_when_inactive(large);
+    let response = ui.add(button);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     response.on_hover_text(label)
 }
 
 /// One entry in the list of servers.
 pub fn server(ui: &mut Ui, title: &str, hint: &str, here: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, here, hint));
-    let active = here || response.hovered() || response.has_focus();
-    let fill = if active {
-        accent(ui)
-    } else {
-        ui.visuals().extreme_bg_color
-    };
-    ui.painter().rect_filled(rect, corner(ui, 46.0), fill);
+    let pointed = response.hovered() || response.has_focus();
+    let active = here || pointed;
+    // A circle turns into a rounded square.
+    let turned = ui.ctx().animate_bool(response.id, active);
+    let back = ui.visuals().extreme_bg_color;
+    let fill = back.lerp_to_gamma(fill(ui), turned);
+    let corner = corner(ui, 48.0) * (1.0 - turned / 3.0);
+    ui.painter().rect_filled(rect, corner, fill);
     let words = title.split_whitespace().filter_map(|w| w.chars().next());
     let initials: String = words.take(2).flat_map(char::to_uppercase).collect();
     let color = if active {
@@ -255,12 +318,22 @@ pub fn server(ui: &mut Ui, title: &str, hint: &str, here: bool) -> Response {
     let font = FontId::proportional(18.0);
     ui.painter()
         .text(rect.center(), Align2::CENTER_CENTER, initials, font, color);
-    if here {
-        let mark = Rect::from_center_size(rect.left_center() - vec2(10.0, 0.0), vec2(6.0, 28.0));
-        ui.painter().rect_filled(mark, 3, ui.visuals().text_color());
-    }
+    let height = match (here, pointed) {
+        (true, _) => 40.0,
+        (_, true) => 20.0,
+        _ => 0.0,
+    };
+    let id = response.id.with("mark");
+    let height = ui.ctx().animate_value_with_time(id, height, 0.1);
+    // Half of it is outside the window.
+    let mark = Rect::from_center_size(rect.left_center() - vec2(12.0, 0.0), vec2(8.0, height));
+    ui.painter()
+        .rect_filled(mark, 4, ui.visuals().strong_text_color());
     response.on_hover_text(hint)
 }
+
+/// Behind the white first letter of those without a picture.
+const COLORS: [u32; 6] = [0x5865f2, 0x5d6673, 0x248045, 0xa85c00, 0xda373c, 0xc2307a];
 
 pub fn paint_avatar(
     ui: &Ui,
@@ -269,7 +342,6 @@ pub fn paint_avatar(
     picture: Option<TextureHandle>,
     ring: Option<Color32>,
 ) {
-    const COLORS: [u32; 6] = [0xe8a87c, 0x94c4b6, 0xd691a3, 0xa9b0de, 0xd9c477, 0xb0cd86];
     let size = rect.width();
     let corner = corner(ui, size);
     let painter = ui.painter();
@@ -286,14 +358,9 @@ pub fn paint_avatar(
             .unwrap_or('?')
             .to_uppercase()
             .to_string();
-        let font = FontId::proportional(size * 0.52);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            initial,
-            font,
-            rgb(0x141113),
-        );
+        let font = FontId::proportional(size * 0.5);
+        let white = Color32::WHITE;
+        painter.text(rect.center(), Align2::CENTER_CENTER, initial, font, white);
     }
     if let Some(ring) = ring {
         let width = (size * 0.06).max(2.0);
@@ -309,14 +376,48 @@ pub fn avatar(
     picture: Option<TextureHandle>,
     size: f32,
     ring: Option<Color32>,
-) {
+) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     paint_avatar(ui, rect, name, picture, ring);
+    rect
+}
+
+/// Whether somebody is online, on the corner of their picture. `back` is what is behind the picture.
+pub fn dot(ui: &Ui, picture: Rect, online: bool, back: Color32) {
+    let size = picture.width();
+    let at = picture.right_bottom() - vec2(size, size) * 0.13;
+    let radius = size * 0.15;
+    let painter = ui.painter();
+    painter.circle_filled(at, radius + 2.5, back);
+    if online {
+        painter.circle_filled(at, radius, live(ui));
+    } else {
+        painter.circle_stroke(at, radius - 1.0, (2.0, dim(ui)));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_untouched_old_colors_change_and_only_once() {
+        let refreshed = |theme, accent: [u8; 3]| {
+            let old = serde_json::json!({ "theme": theme, "accent": accent, "zoom": 1.25 });
+            let mut look: Look = serde_json::from_value(old).unwrap();
+            look.refresh();
+            assert_eq!(look.zoom, 1.25);
+            look
+        };
+        let ember = [255, 148, 92];
+        let mut look = refreshed(0, ember);
+        assert_eq!((look.theme, look.accent), (5, ACCENTS[0].1));
+        (look.theme, look.accent) = (0, ember);
+        look.refresh();
+        assert_eq!((look.theme, look.accent), (0, ember));
+        assert_eq!(refreshed(1, ember).theme, 1);
+        assert_eq!(refreshed(0, [1, 2, 3]).theme, 0);
+    }
 
     #[test]
     fn every_accent_is_readable_everywhere() {
@@ -335,11 +436,15 @@ mod tests {
             ] {
                 let [r, g, b] = accent;
                 let accent = readable(Color32::from_rgb(r, g, b), raised, text);
-                assert!(
-                    contrast(accent, raised) >= 4.5 && contrast(on(accent), accent) >= 4.5,
-                    "{name}"
-                );
+                assert!(contrast(accent, raised) >= 4.5, "{name}");
             }
+        }
+        for shade in 0..=255 {
+            let gray = Color32::from_gray(shade);
+            assert!(contrast(on(gray), gray) >= 4.5, "{shade}");
+        }
+        for color in COLORS.map(rgb).into_iter().chain([RED]) {
+            assert!(contrast(Color32::WHITE, color) >= 4.5, "{color:?}");
         }
     }
 }

@@ -74,6 +74,8 @@ fn main() -> eframe::Result {
                     .talk_global
                     .store(e.state == HotKeyState::Pressed, Relaxed);
             }));
+            theme::fonts(&cc.egui_ctx);
+            app.saved.settings.look.refresh();
             app.saved.settings.apply(&cc.egui_ctx, &app.controls);
             let ctx = cc.egui_ctx.clone();
             card::prepare(app.data.clone(), false, move || ctx.request_repaint());
@@ -471,7 +473,7 @@ impl App {
         }
         let frame = egui::Frame::new()
             .fill(ui.visuals().panel_fill)
-            .inner_margin(Margin::symmetric(10, 12));
+            .inner_margin(Margin::symmetric(12, 12));
         let (mut open, mut remove, mut add) = (None, None, false);
         let current = self
             .saved
@@ -481,9 +483,9 @@ impl App {
             .frame(frame)
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(66.0)
+            .exact_size(72.0)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
                 for (i, server) in self.saved.servers.iter().enumerate() {
                     let here = current == Some(i);
                     let hint = if server.mine && self.host.is_some() {
@@ -508,7 +510,8 @@ impl App {
                         }
                     });
                 }
-                add = theme::icon(ui, "+", "Join or host another server", None, 46.0).clicked();
+                let green = Some(theme::live(ui));
+                add = theme::icon(ui, "+", "Join or host another server", green, 48.0).clicked();
             });
         if add {
             self.disconnect();
@@ -625,7 +628,7 @@ impl App {
         let mut stop = false;
         let modal = egui::Modal::new("invite".into()).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.label(RichText::new("Invite friends").size(20.0).strong());
+            ui.label(theme::bold("Invite friends").size(20.0));
             ui.label("Send this link. They paste it into Voicespeak and pick a name.");
             if let Some(address) = address {
                 let link = format!("{address}/{}", session.server.invite);
@@ -690,7 +693,7 @@ impl App {
                 ui.add_space((ui.available_height() - 500.0).max(0.0) / 2.0);
                 theme::card(ui, 32).show(ui, |ui| {
                     ui.set_width(360.0);
-                    let title = RichText::new("voicespeak").size(30.0).strong();
+                    let title = theme::bold("voicespeak").size(28.0);
                     ui.label(title.color(theme::accent(ui)));
                     if self.retry.is_some() || (self.net.is_some() && self.password.is_empty()) {
                         self.waiting(ui);
@@ -755,7 +758,7 @@ impl App {
                 (_, label) => label,
             };
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                let label = ui.label(RichText::new(label).small().color(theme::dim(ui)));
+                let label = ui.label(theme::bold(label).small().color(theme::dim(ui)));
                 let edit = egui::TextEdit::singleline(value)
                     .password(secret)
                     .margin(Margin::symmetric(12, 9));

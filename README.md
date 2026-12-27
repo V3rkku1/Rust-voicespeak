@@ -11,7 +11,7 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 - Voice rooms with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
 - Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
 - An owner and moderators, who create, rename and delete rooms, delete messages and ban people
-- Five themes, any accent color, columns or floating cards, compact messages, corners and size
+- Six themes, any accent color, columns or floating cards, compact messages, corners and size
 - Updates itself from this repository's releases
 
 | Key | |
