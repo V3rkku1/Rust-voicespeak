@@ -31,6 +31,12 @@ jobs:
         shell: bash
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
       - run: cargo test --release --locked
+      # These need a Windows with a screen and a sound service.
+      - name: Test sharing the screen and the sound
+        shell: bash
+        run: |
+          net start Audiosrv || true
+          cargo test --release --locked --bin voicespeak -- --ignored --nocapture --test-threads 1
       - run: cargo build --release --locked --bin voicespeak
       - shell: bash
         run: mv "target/release/${{ matrix.built }}" "${{ matrix.name }}"

@@ -9,6 +9,8 @@ pub const VOICE: u8 = 0;
 pub const VIDEO: u8 = 1;
 /// A video frame that decodes without earlier ones.
 pub const VIDEO_KEY: u8 = 2;
+/// What plays on the computer whose screen is shared.
+pub const SOUND: u8 = 3;
 
 pub const MAX_TEXT: usize = 2000;
 pub const MAX_NAME: usize = 32;

@@ -1,6 +1,7 @@
 use crate::{
-    card,
+    audio, card,
     net::{Event, Frames, Out},
+    sound,
 };
 use eframe::egui::{ColorImage, Context};
 use image::RgbaImage;
@@ -41,6 +42,8 @@ pub struct Quality {
     pub data: f32,
     /// Use the graphics card if it can encode.
     pub card: bool,
+    /// Share what plays on this computer too.
+    pub sound: bool,
 }
 
 impl Default for Quality {
@@ -50,6 +53,7 @@ impl Default for Quality {
             fps: 30,
             data: 1.0,
             card: true,
+            sound: true,
         }
     }
 }
@@ -103,11 +107,21 @@ impl Share {
     pub fn start(
         monitor: u32,
         quality: Quality,
-        video: Out,
+        [out, video]: [Out; 2],
         events: mpsc::Sender<Event>,
         ctx: Context,
     ) -> Self {
         let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Sent::default()));
+        if quality.sound && sound::SUPPORTED {
+            let (stopped, events, ctx) = (stop.clone(), events.clone(), ctx.clone());
+            thread::spawn(move || {
+                if let Err(e) = audio::share_sound(out, &stopped) {
+                    let text = format!("Your screen is shared without sound: {e}");
+                    let _ = events.send(Event::Notice(text));
+                    ctx.request_repaint();
+                }
+            });
+        }
         let (stopped, counters) = (stop.clone(), sent.clone());
         thread::spawn(move || {
             if let Err(e) = capture(monitor, quality, video, &counters, &stopped)
@@ -247,6 +261,33 @@ fn scaled(image: &Arc<RgbaImage>, max_height: u32) -> Arc<RgbaImage> {
     Arc::new(small.unwrap_or_default())
 }
 
+/// Finds the monitor again after it was lost. Windows takes it away whenever a game switches to full screen, the
+/// resolution changes or the computer is locked. Returns `None` when told to stop.
+fn reopen(id: u32, name: &str, stop: &AtomicBool) -> Result<Option<Source>, Box<dyn Error>> {
+    let lost = Instant::now();
+    while !stop.load(Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        let monitors = Monitor::all().unwrap_or_default();
+        // The id can change together with the resolution.
+        let same = monitors
+            .iter()
+            .find(|m| m.id().is_ok_and(|i| i == id))
+            .or_else(|| monitors.iter().find(|m| m.name().is_ok_and(|n| n == name)));
+        match same {
+            Some(monitor) => {
+                if let Ok(source) = Source::open(monitor.clone()) {
+                    return Ok(Some(source));
+                }
+            }
+            None if lost.elapsed() > Duration::from_secs(10) => {
+                return Err("the screen is gone".into());
+            }
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Captures and shrinks on this thread, and encodes on another, so that both can take a whole frame's time.
 fn capture(
     id: u32,
@@ -259,7 +300,8 @@ fn capture(
         .into_iter()
         .find(|m| m.id().is_ok_and(|i| i == id))
         .ok_or("screen is gone")?;
-    let source = Source::open(monitor)?;
+    let name = monitor.name().unwrap_or_default();
+    let mut source = Source::open(monitor)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let counters = sent.clone();
     let encoding =
@@ -271,8 +313,16 @@ fn capture(
     while !stop.load(Relaxed) {
         thread::sleep(due.saturating_duration_since(Instant::now()));
         due = Instant::now().max(due + period);
-        let Some(image) = source.next()? else {
-            continue;
+        let image = match source.next() {
+            Ok(Some(image)) => image,
+            Ok(None) => continue,
+            Err(_) => match reopen(id, &name, stop)? {
+                Some(again) => {
+                    source = again;
+                    continue;
+                }
+                None => break,
+            },
         };
         // A still screen costs almost nothing this way.
         if image == *last {
@@ -512,6 +562,51 @@ fn decode(decoder: &mut Decoder, data: &[u8]) -> Option<ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "changes the resolution of the screen, see release.yml"]
+    fn goes_on_after_the_screen_changed() {
+        // Picks another resolution, as games do. The numbers are places in the DEVMODEA structure.
+        const SWITCH: &str = r#"
+            $u = Add-Type -PassThru -Name U -MemberDefinition '
+                [DllImport("user32.dll")] public static extern int ChangeDisplaySettingsA(byte[] m, int f);
+                [DllImport("user32.dll")] public static extern bool EnumDisplaySettingsA(string d, int n, byte[] m);'
+            $m = New-Object byte[] 156; $m[36] = 156
+            [void]$u::EnumDisplaySettingsA([NullString]::Value, -1, $m)
+            $old = [BitConverter]::ToInt32($m, 112)
+            for ($i = 0; $u::EnumDisplaySettingsA([NullString]::Value, $i, $m); $i++) {
+                $h = [BitConverter]::ToInt32($m, 112)
+                if ($h -ne $old -and $h -ge 600 -and $u::ChangeDisplaySettingsA($m, 0) -eq 0) { "$old $h"; exit }
+            }"#;
+        let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Sent::default()));
+        let (out, _kept) = tokio::sync::mpsc::channel(10_000);
+        let id = Monitor::all().unwrap()[0].id().unwrap();
+        let (stopped, counters) = (stop.clone(), sent.clone());
+        let sharing = thread::spawn(move || {
+            let quality = Quality {
+                height: 2160,
+                card: false,
+                ..Default::default()
+            };
+            capture(id, quality, out, &counters, &stopped).map_err(|e| e.to_string())
+        });
+        thread::sleep(Duration::from_secs(3));
+        let before = sent.height.load(Relaxed);
+        let mut shell = std::process::Command::new("powershell");
+        let output = shell
+            .args(["-NoProfile", "-Command", SWITCH])
+            .output()
+            .unwrap();
+        println!("{output:?}");
+        thread::sleep(Duration::from_secs(4));
+        let after = sent.height.load(Relaxed);
+        println!("{before} lines, then {after}");
+        assert!(!sharing.is_finished(), "still sharing");
+        assert!(before > 0 && after > 0 && before != after);
+        stop.store(true, Relaxed);
+        sharing.join().unwrap().unwrap();
+    }
 
     #[test]
     fn screen_survives_the_codec() {

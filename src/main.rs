@@ -11,6 +11,7 @@ mod peer;
 mod screen;
 mod session;
 mod settings;
+mod sound;
 mod text;
 mod theme;
 mod update;
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use session::{Env, Session, Want};
 use settings::Settings;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -97,6 +99,8 @@ struct Known {
     name: String,
     /// Logs in without the password, until logging out.
     login: Option<String>,
+    /// Of the people and shared screens that the user has adjusted.
+    volumes: HashMap<audio::Source, f32>,
 }
 
 /// Kept between runs. Passwords are left out because this file is plain text.
@@ -296,8 +300,14 @@ impl App {
                     let index = self.saved.servers.iter().position(same);
                     let index = index.unwrap_or(self.saved.servers.len());
                     match self.saved.servers.get_mut(index) {
-                        Some(old) => *old = known.clone(),
+                        Some(old) => {
+                            known.volumes = std::mem::take(&mut old.volumes);
+                            *old = known.clone();
+                        }
                         None => self.saved.servers.push(known.clone()),
+                    }
+                    for (source, volume) in &known.volumes {
+                        net.mixer.set_volume(*source, *volume);
                     }
                     self.saved.last = Some(index);
                     self.server = Some(known);
@@ -375,6 +385,15 @@ impl App {
             Want::Quality(quality) => {
                 self.saved.settings.screen = quality;
                 card::WANTED.store(quality.card, Relaxed);
+            }
+            Want::Volume(source, volume) => {
+                if let Some(net) = &self.net {
+                    net.mixer.set_volume(source, volume);
+                }
+                let last = self.saved.last;
+                if let Some(known) = last.and_then(|i| self.saved.servers.get_mut(i)) {
+                    known.volumes.insert(source, volume);
+                }
             }
             Want::StopHosting => self.stop_hosting(),
             Want::LogOut => self.log_out(),

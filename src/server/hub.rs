@@ -433,7 +433,7 @@ impl Hub {
         let (id, Some(room)) = (me.id, me.voice) else {
             return;
         };
-        if kind > VIDEO_KEY || (kind != VOICE && !me.sharing) {
+        if kind > SOUND || (kind != VOICE && !me.sharing) {
             return;
         }
         let mut out = Vec::with_capacity(data.len() + 4);
@@ -447,7 +447,7 @@ impl Hub {
             .filter(|c| c.id != id && c.voice == Some(room))
         {
             // Late media is useless: slow links lose video first, then voice, and never chat.
-            if kind == VOICE {
+            if kind == VOICE || kind == SOUND {
                 if c.tx.max_capacity() - c.tx.capacity() < 50 {
                     let _ = c.tx.try_send(out.clone());
                 }
@@ -888,7 +888,11 @@ mod tests {
         }
         drain(&mut brx);
         t.hub.media("ann", &[VIDEO_KEY, 7]);
-        assert!(screen.try_recv().is_err(), "not sharing yet");
+        t.hub.media("ann", &[SOUND, 7]);
+        assert!(
+            screen.try_recv().is_err() && brx.try_recv().is_err(),
+            "not sharing yet"
+        );
         t.hub.handle("ann", ClientMsg::Share { on: true });
         drain(&mut brx);
         drain(&mut crx);
@@ -905,6 +909,8 @@ mod tests {
         }
         t.hub.media("ann", &[VOICE, 7]);
         assert!(brx.try_recv().is_ok(), "voice passes a full video queue");
+        t.hub.media("ann", &[SOUND, 7]);
+        assert_eq!(brx.try_recv().unwrap().into_data()[0], SOUND);
         drain(&mut screen);
         t.hub.media("ann", &[VIDEO, 7]);
         assert!(

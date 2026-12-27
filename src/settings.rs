@@ -2,6 +2,7 @@ use crate::{
     audio::{self, Controls},
     card,
     screen::{HEIGHTS, Quality, RATES},
+    sound,
     theme::{self, ACCENTS, Look, THEMES, dim, heading, icon, primary},
 };
 use eframe::egui::{self, Align, Layout, Margin, RichText, Sense, StrokeKind, Ui, vec2};
@@ -262,7 +263,7 @@ impl Window {
                     ("Speaker volume", &mut s.volume),
                 ] {
                     let label = ui.label(name);
-                    ui.add(percent(value)).labelled_by(label.id);
+                    ui.add(percent(value, 2.0)).labelled_by(label.id);
                     ui.end_row();
                 }
             });
@@ -322,8 +323,8 @@ impl Window {
     }
 }
 
-pub fn percent(value: &mut f32) -> egui::Slider<'_> {
-    egui::Slider::new(value, 0.0..=2.0)
+pub fn percent(value: &mut f32, most: f32) -> egui::Slider<'_> {
+    egui::Slider::new(value, 0.0..=most)
         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
         .custom_parser(|s| Some(s.trim_end_matches('%').parse::<f64>().ok()? / 100.0))
 }
@@ -375,6 +376,10 @@ pub fn quality(ui: &mut Ui, q: &mut Quality, (width, height): (u32, u32)) {
     );
     ui.label(RichText::new(hint).small().color(dim(ui)));
     graphics_card(ui, &mut q.card);
+    if sound::SUPPORTED {
+        ui.checkbox(&mut q.sound, "Share the sound of this computer")
+            .on_hover_text("Everything that plays, except for Voicespeak itself");
+    }
 }
 
 /// Everyone who sends or watches 4K needs this, because processors are too slow for it.

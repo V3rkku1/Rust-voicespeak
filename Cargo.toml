@@ -23,7 +23,7 @@ default = ["app", "server"]
 app = [
     "server", "dep:arboard", "dep:axum-server", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
     "dep:iroh", "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
-    "dep:tokio-tungstenite", "dep:libc", "dep:xcap", "dep:xcb", "tokio/io-util",
+    "dep:tokio-tungstenite", "dep:libc", "dep:wasapi", "dep:xcap", "dep:xcb", "tokio/io-util",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
@@ -58,6 +58,10 @@ xcap = { version = "0.11", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
 xcb = { version = "1.7", features = ["randr", "shm"], optional = true }
+
+# Records what other programs play. cpal can only record everything, friends included.
+[target.'cfg(windows)'.dependencies]
+wasapi = { version = "0.28", optional = true }
 
 # Unoptimised audio and video code is too slow for live calls.
 [profile.dev.package."*"]

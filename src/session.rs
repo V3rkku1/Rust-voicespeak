@@ -37,6 +37,8 @@ pub enum Want {
     Invite,
     StopHosting,
     LogOut,
+    /// Play this louder or quieter, and remember it.
+    Volume(audio::Source, f32),
     /// Remember this screen quality.
     Quality(Quality),
     Chime(&'static [f32]),
@@ -474,8 +476,9 @@ impl Session {
     fn start_share(&mut self, env: &Env, ctx: &egui::Context, id: u32, quality: Quality) {
         self.picker.clear();
         env.net.send(&ClientMsg::Share { on: true });
-        let (video, events) = (env.net.video.clone(), env.net.events_tx.clone());
-        self.share = Some(Share::start(id, quality, video, events, ctx.clone()));
+        let outs = [env.net.out.clone(), env.net.video.clone()];
+        let events = env.net.events_tx.clone();
+        self.share = Some(Share::start(id, quality, outs, events, ctx.clone()));
     }
 
     /// Applies a changed quality to a running share.
@@ -1041,12 +1044,7 @@ impl Session {
                     ui.close();
                 }
                 if p.online {
-                    let label =
-                        ui.label(RichText::new("Volume, only for you").small().color(dim(ui)));
-                    let mut volume = env.net.mixer.volume(p.id);
-                    if ui.add(percent(&mut volume)).labelled_by(label.id).changed() {
-                        env.net.mixer.set_volume(p.id, volume);
-                    }
+                    self.wants.extend(volumes(ui, env, p));
                 }
                 if self.role() == Role::Owner {
                     let (label, role) = match p.role {
@@ -1721,6 +1719,7 @@ impl Session {
             shown = vec![one];
         }
         let (mut clicked, mut full) = (None, None);
+        let mut wants = vec![];
         for (rect, p) in grid(ui.available_rect_before_wrap(), shown.len())
             .into_iter()
             .zip(&shown)
@@ -1734,7 +1733,8 @@ impl Session {
                 clicked = Some(p.id);
             }
             if self.screens.contains_key(&p.id) {
-                tile.on_hover_text("Click to enlarge, double-click for full screen");
+                tile.clone()
+                    .on_hover_text("Click to enlarge, double-click for full screen");
             }
             let speaking = self.speaking(env, p.id);
             ui.painter().rect_filled(rect, 16, ui.visuals().window_fill);
@@ -1774,7 +1774,23 @@ impl Session {
                 .rect_filled(label, 8, Color32::from_black_alpha(170));
             ui.painter()
                 .galley(label.min + vec2(8.0, 4.0), text, Color32::WHITE);
+            if p.id != self.me {
+                let place = Align2::RIGHT_BOTTOM
+                    .anchor_size(rect.right_bottom() - vec2(12.0, 12.0), vec2(34.0, 34.0));
+                let button = ui
+                    .scope_builder(UiBuilder::new().max_rect(place).id_salt(p.id), |ui| {
+                        icon(ui, "🔊", &format!("Volume of {}", p.name), None, 34.0)
+                    })
+                    .inner;
+                for opened in [Popup::menu(&button), Popup::context_menu(&tile)] {
+                    opened
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .width(240.0)
+                        .show(|ui| wants.extend(volumes(ui, env, p)));
+                }
+            }
         }
+        self.wants.extend(wants);
         if full.is_some() {
             self.enlarged = full;
             self.set_full(ui.ctx(), true);
@@ -1948,6 +1964,25 @@ fn row(ui: &mut Ui, mark: RichText, name: &str, selected: bool, unread: Option<&
             .min_size(vec2(ui.available_width(), 34.0)),
     )
     .clicked()
+}
+
+/// Sliders for how loud somebody is for this user.
+fn volumes(ui: &mut Ui, env: &Env, p: &Person) -> Vec<Want> {
+    let mut wants = vec![];
+    for screen in [false, true] {
+        if screen && !p.sharing {
+            continue;
+        }
+        let what = if screen { "screen" } else { "voice" };
+        let text = format!("Volume of {}'s {what}, only for you", p.name);
+        let label = ui.label(RichText::new(text).small().color(dim(ui)));
+        let mut volume = env.net.mixer.volume((p.id, screen));
+        let slider = ui.add(percent(&mut volume, 4.0));
+        if slider.labelled_by(label.id).changed() {
+            wants.push(Want::Volume((p.id, screen), volume));
+        }
+    }
+    wants
 }
 
 fn status_marks(ui: &mut Ui, p: &Person) {

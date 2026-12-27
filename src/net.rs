@@ -164,7 +164,9 @@ async fn run(
                             let here = people
                                 .iter()
                                 .filter(|p| room.is_some() && p.voice == room && p.id != me);
-                            mixer.keep(&here.clone().map(|p| p.id).collect::<Vec<_>>());
+                            let voices = here.clone().map(|p| (p.id, false));
+                            let sounds = here.clone().filter(|p| p.sharing).map(|p| (p.id, true));
+                            mixer.keep(&voices.chain(sounds).collect::<Vec<_>>());
                             video.keep(here.filter(|p| p.sharing).map(|p| p.id).collect());
                         }
                         _ => {}
@@ -175,7 +177,7 @@ async fn run(
                 Message::Binary(data) if data.len() >= 5 => {
                     let id = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
                     match data[0] {
-                        VOICE => mixer.push(id, &data[5..]),
+                        VOICE | SOUND => mixer.push((id, data[0] == SOUND), &data[5..]),
                         kind => video.push(id, kind == VIDEO_KEY, data[5..].to_vec()),
                     }
                 }

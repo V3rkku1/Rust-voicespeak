@@ -190,7 +190,8 @@ More info, then Run anyway.
 ## Limits
 
 - Use headphones: there is no echo cancellation.
-- Screen share has no sound. Without the graphics card, four cores of a server processor reached about 90 frames per
+- Sharing the sound of a screen needs Windows 10 version 2004 or newer, and is mono. Everybody can hear it, with any
+  system. Without the graphics card, four cores of a server processor reached about 90 frames per
   second in 1080p and 20 in 4K. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
 - A forgotten password can only be reset on a server that runs on its own.

@@ -1,4 +1,4 @@
-use crate::net::Out;
+use crate::{net::Out, sound};
 use cpal::{
     BufferSize, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig,
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
-use voicespeak::VOICE;
+use voicespeak::{SOUND, VOICE};
 
 const RATE: usize = 48_000;
 /// 20 ms, the usual Opus frame.
@@ -28,6 +28,9 @@ const REVIEW: u32 = 100;
 /// Quieter than this is not sent, once it has lasted `HOLD` frames.
 const SILENCE: f32 = 0.0008;
 const HOLD: u32 = 20;
+
+/// Somebody's voice, or with `true` the sound of the screen they share.
+pub type Source = (u32, bool);
 
 struct Speaker {
     decoder: opus::Decoder,
@@ -136,9 +139,9 @@ impl Controls {
 /// Decodes everyone's voice and mixes it into one 48 kHz mono signal.
 #[derive(Default)]
 pub struct Mixer {
-    speakers: Mutex<HashMap<u32, Speaker>>,
-    /// Personal volume of people the user has adjusted.
-    volumes: Mutex<HashMap<u32, f32>>,
+    speakers: Mutex<HashMap<Source, Speaker>>,
+    /// Personal volume of what the user has adjusted.
+    volumes: Mutex<HashMap<Source, f32>>,
     chime: Mutex<VecDeque<f32>>,
 }
 
@@ -146,12 +149,19 @@ fn loudness(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
 }
 
+/// Keeps loud samples in range by bending them, because cutting them off crackles.
+fn soft(sample: f32) -> f32 {
+    const FREE: f32 = 0.8;
+    let over = (sample.abs() - FREE).max(0.0) / (1.0 - FREE);
+    sample.clamp(-FREE, FREE) + sample.signum() * over.tanh() * (1.0 - FREE)
+}
+
 /// Louder than this counts as speaking.
 pub const SPEAKING: f32 = 0.01;
 
 impl Mixer {
-    /// Forgets everyone else, and admits only these people.
-    pub fn keep(&self, ids: &[u32]) {
+    /// Forgets everything else, and admits only these.
+    pub fn keep(&self, ids: &[Source]) {
         let mut speakers = self.speakers.lock().unwrap();
         speakers.retain(|id, _| ids.contains(id));
         for id in ids {
@@ -176,7 +186,7 @@ impl Mixer {
         }
     }
 
-    pub fn push(&self, id: u32, packet: &[u8]) {
+    pub fn push(&self, id: Source, packet: &[u8]) {
         let mut speakers = self.speakers.lock().unwrap();
         let Some(s) = speakers.get_mut(&id) else {
             return;
@@ -200,11 +210,16 @@ impl Mixer {
     }
 
     pub fn speaking(&self, id: u32) -> bool {
-        let loud = self.speakers.lock().unwrap().get(&id).and_then(|s| s.loud);
+        let loud = self
+            .speakers
+            .lock()
+            .unwrap()
+            .get(&(id, false))
+            .and_then(|s| s.loud);
         loud.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
     }
 
-    pub fn volume(&self, id: u32) -> f32 {
+    pub fn volume(&self, id: Source) -> f32 {
         self.volumes
             .lock()
             .unwrap()
@@ -213,7 +228,7 @@ impl Mixer {
             .unwrap_or(1.0)
     }
 
-    pub fn set_volume(&self, id: u32, volume: f32) {
+    pub fn set_volume(&self, id: Source, volume: f32) {
         self.volumes.lock().unwrap().insert(id, volume);
     }
 
@@ -426,6 +441,79 @@ fn suppress_noise(state: &mut DenoiseState, frame: &mut [f32]) {
     }
 }
 
+/// Encodes and sends frames, but not silence.
+struct Sender {
+    kind: u8,
+    encoder: opus::Encoder,
+    out: Option<Out>,
+    quiet: u32,
+    sending: bool,
+}
+
+impl Sender {
+    fn new(kind: u8, use_for: opus::Application, out: Option<Out>) -> Result<Self, Error> {
+        Ok(Self {
+            kind,
+            encoder: opus::Encoder::new(RATE as u32, opus::Channels::Mono, use_for)?,
+            out,
+            quiet: 0,
+            sending: false,
+        })
+    }
+
+    fn frame(&mut self, frame: &[f32], wanted: bool) {
+        self.quiet = if loudness(frame) > SILENCE {
+            0
+        } else {
+            self.quiet + 1
+        };
+        if !wanted || self.quiet >= HOLD {
+            return self.pause();
+        }
+        self.sending = true;
+        if let Ok(packet) = self.encoder.encode_vec_float(frame, 1000) {
+            self.send(&packet);
+        }
+    }
+
+    /// An empty packet tells that this is a pause, not a slow connection.
+    fn pause(&mut self) {
+        if std::mem::take(&mut self.sending) {
+            self.send(&[]);
+        }
+    }
+
+    /// On a stalled uplink drops voice instead of sending it late.
+    fn send(&self, packet: &[u8]) {
+        if let Some(out) = &self.out
+            && out.max_capacity() - out.capacity() < 50
+        {
+            let _ = out.try_send(Message::binary([&[self.kind], packet].concat()));
+        }
+    }
+}
+
+/// Sends what this computer plays until told to stop.
+// shortcut: mono like the voices, make the mixer stereo if shared music or films should sound wide.
+pub fn share_sound(out: Out, stop: &AtomicBool) -> Result<(), Error> {
+    let mut sender = Sender::new(SOUND, opus::Application::Audio, Some(out))?;
+    sender.encoder.set_bitrate(opus::Bitrate::Bits(128_000))?;
+    let mut waiting = Vec::with_capacity(FRAME);
+    sound::capture(stop, |samples| {
+        if samples.is_empty() {
+            waiting.clear();
+            return sender.pause();
+        }
+        for sample in samples {
+            waiting.push(*sample);
+            if waiting.len() == FRAME {
+                sender.frame(&waiting, true);
+                waiting.clear();
+            }
+        }
+    })
+}
+
 // shortcut: no echo cancellation, so speakers feed back into the microphone; add WebRTC's AEC when headphones are not enough.
 fn record<T: SizedSample>(
     device: &cpal::Device,
@@ -436,13 +524,12 @@ fn record<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let mut encoder =
-        opus::Encoder::new(RATE as u32, opus::Channels::Mono, opus::Application::Voip)?;
+    let mut sender = Sender::new(VOICE, opus::Application::Voip, out)?;
     let channels = config.channels() as usize;
     let mut resampler = Resampler::new(config.sample_rate() as usize, RATE);
     let mut frame = Vec::with_capacity(FRAME);
     let mut denoiser = DenoiseState::new();
-    let (mut bitrate, mut quiet, mut sending) = (0, 0, false);
+    let mut bitrate = 0;
     let on_error = controls.clone().on_error();
     let on_audio = move |data: &[T], _: &_| {
         let mut input = data
@@ -457,35 +544,18 @@ where
                 suppress_noise(&mut denoiser, &mut frame);
             }
             let gain = controls.gain.get();
-            frame
-                .iter_mut()
-                .for_each(|s| *s = (*s * gain).clamp(-1.0, 1.0));
+            frame.iter_mut().for_each(|s| *s = soft(*s * gain));
             controls.level.set(loudness(&frame));
             let wanted = controls.bitrate.load(Relaxed);
             if wanted != bitrate
-                && encoder
+                && sender
+                    .encoder
                     .set_bitrate(opus::Bitrate::Bits(wanted as i32))
                     .is_ok()
             {
                 bitrate = wanted;
             }
-            quiet = if loudness(&frame) > SILENCE {
-                0
-            } else {
-                quiet + 1
-            };
-            let send = !controls.silent() && quiet < HOLD;
-            // An empty packet tells that this is a pause, not a slow connection.
-            let ending = std::mem::replace(&mut sending, send) && !send;
-            // On a stalled uplink drop voice instead of sending it late.
-            if let Some(out) = &out
-                && (send || ending)
-                && out.max_capacity() - out.capacity() < 50
-                && let Ok(packet) = encoder.encode_vec_float(&frame, 1000)
-            {
-                let packet = if send { &packet[..] } else { &[] };
-                let _ = out.try_send(Message::binary([&[VOICE], packet].concat()));
-            }
+            sender.frame(&frame, !controls.silent());
             frame.clear();
         }
     };
@@ -518,9 +588,7 @@ fn play<T: SizedSample + FromSample<f32>>(
                 used += 1;
                 Some(block[used - 1])
             });
-            out.fill(T::from_sample(
-                (sample.unwrap_or(0.0) * volume).clamp(-1.0, 1.0),
-            ));
+            out.fill(T::from_sample(soft(sample.unwrap_or(0.0) * volume)));
         }
     };
     Ok(device.build_output_stream(low_latency(&config), on_audio, on_error, None)?)
@@ -576,30 +644,30 @@ mod tests {
     #[test]
     fn delay_follows_the_connection() {
         let mixer = Mixer::default();
-        mixer.keep(&[1]);
+        mixer.keep(&[(1, false)]);
         let mut encoder =
             opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
         let packet = encoder.encode_vec_float(&[0.1; FRAME], 1000).unwrap();
-        let lead = || mixer.speakers.lock().unwrap()[&1].lead;
-        let buffered = || mixer.speakers.lock().unwrap()[&1].buffer.len();
+        let lead = || mixer.speakers.lock().unwrap()[&(1, false)].lead;
+        let buffered = || mixer.speakers.lock().unwrap()[&(1, false)].buffer.len();
         let mut out = [0.0; FRAME];
         // Short words with pauses are not a bad connection.
         for _ in 0..5 {
-            (0..3).for_each(|_| mixer.push(1, &packet));
-            mixer.push(1, &[]);
+            (0..3).for_each(|_| mixer.push((1, false), &packet));
+            mixer.push((1, false), &[]);
             (0..5).for_each(|_| mixer.mix(&mut out));
         }
         assert!(lead() == MIN_LEAD && buffered() == 0);
         // Two packets at a time with nothing in between: every second frame is late.
         for _ in 0..3 {
-            mixer.push(1, &packet);
-            mixer.push(1, &packet);
+            mixer.push((1, false), &packet);
+            mixer.push((1, false), &packet);
             (0..3).for_each(|_| mixer.mix(&mut out));
         }
         assert!(lead() > MIN_LEAD, "an unsteady connection gets more room");
-        (0..10).for_each(|_| mixer.push(1, &packet));
+        (0..10).for_each(|_| mixer.push((1, false), &packet));
         for _ in 0..REVIEW * 10 {
-            mixer.push(1, &packet);
+            mixer.push((1, false), &packet);
             mixer.mix(&mut out);
         }
         assert!(
@@ -609,9 +677,9 @@ mod tests {
     }
 
     #[test]
-    fn mixer_plays_only_admitted_people() {
+    fn mixer_plays_only_what_is_admitted() {
         let mixer = Mixer::default();
-        mixer.keep(&[1]);
+        mixer.keep(&[(1, false)]);
         let mut encoder =
             opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
         for f in 0..5 {
@@ -619,16 +687,46 @@ mod tests {
                 .map(|i| ((f * FRAME + i) as f32 * 0.05).sin() * 0.5)
                 .collect();
             let packet = encoder.encode_vec_float(&tone, 1000).unwrap();
-            mixer.push(1, &packet);
-            mixer.push(2, &packet);
+            mixer.push((1, false), &packet);
+            mixer.push((1, true), &packet);
         }
         assert!(mixer.speaking(1) && !mixer.speaking(2));
         let mut out = [0.0; MIN_LEAD];
         mixer.mix(&mut out);
         assert!(loudness(&out) > SPEAKING);
-        mixer.set_volume(1, 0.0);
-        mixer.push(1, &encoder.encode_vec_float(&[0.5; FRAME], 1000).unwrap());
+        mixer.set_volume((1, false), 0.0);
+        mixer.push(
+            (1, false),
+            &encoder.encode_vec_float(&[0.5; FRAME], 1000).unwrap(),
+        );
         mixer.mix(&mut out);
-        assert_eq!(loudness(&out), 0.0);
+        assert_eq!(
+            loudness(&out),
+            0.0,
+            "neither the muted voice nor the sound that was not admitted"
+        );
+    }
+
+    #[test]
+    fn loud_sound_bends_instead_of_being_cut() {
+        let bent: Vec<f32> = (0..=40).map(|i| soft(i as f32 / 20.0)).collect();
+        assert_eq!(bent[10], 0.5);
+        assert!(bent.windows(2).all(|w| w[0] < w[1]) && bent[40] <= 1.0);
+        assert_eq!(soft(-1.5), -soft(1.5));
+    }
+
+    #[test]
+    fn silence_is_not_sent() {
+        let (out, mut sent) = tokio::sync::mpsc::channel(256);
+        let mut sender = Sender::new(SOUND, opus::Application::Audio, Some(out)).unwrap();
+        let mut sizes = |sender: &mut Sender, level: f32, frames: u32| {
+            (0..frames).for_each(|_| sender.frame(&[level; FRAME], true));
+            std::iter::from_fn(|| sent.try_recv().ok())
+                .map(|m| m.into_data().len())
+                .collect::<Vec<_>>()
+        };
+        assert!(sizes(&mut sender, 0.0, HOLD - 1).len() as u32 == HOLD - 1);
+        assert_eq!(sizes(&mut sender, 0.0, 5), [1], "one empty packet ends it");
+        assert!(sizes(&mut sender, 0.1, 2).iter().all(|n| *n > 1));
     }
 }
