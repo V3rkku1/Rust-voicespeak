@@ -196,7 +196,8 @@ impl Share {
 
 /// Where frames come from.
 enum Source {
-    Stream(VideoRecorder, FrameReceiver),
+    /// The picture is the first one, because Windows streams nothing before something on the screen changes.
+    Stream(VideoRecorder, FrameReceiver, Option<RgbaImage>),
     Camera(card::Camera),
     #[cfg(target_os = "linux")]
     Poll(Monitor),
@@ -216,18 +217,26 @@ impl Source {
         #[cfg(not(any(windows, target_os = "macos")))]
         let (recorder, frames) = monitor.video_recorder()?;
         recorder.start()?;
-        Ok(Self::Stream(recorder, frames))
+        let first = if cfg!(windows) {
+            monitor.capture_image().ok()
+        } else {
+            None
+        };
+        Ok(Self::Stream(recorder, frames, first))
     }
 
     /// The newest picture, or `None` if there was no new one for a while.
-    fn next(&self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
-        let (_, frames) = match self {
+    fn next(&mut self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
+        let frames = match self {
             #[cfg(target_os = "linux")]
             Self::Shared(grabber) => return grabber.grab().map(Some),
             #[cfg(target_os = "linux")]
             Self::Poll(monitor) => return Ok(Some(monitor.capture_image()?)),
             Self::Camera(camera) => return camera.next(),
-            Self::Stream(recorder, frames) => (recorder, frames),
+            Self::Stream(_, frames, first) => match first.take() {
+                Some(image) => return Ok(Some(image)),
+                None => frames,
+            },
         };
         let mut frame = match frames.recv_timeout(Duration::from_millis(200)) {
             Ok(frame) => frame,
@@ -384,7 +393,7 @@ fn capture(
         }
         last = image;
     }
-    if let Source::Stream(recorder, _) = &source {
+    if let Source::Stream(recorder, ..) = &source {
         let _ = recorder.stop();
     }
     drop(tx);
@@ -659,7 +668,8 @@ mod tests {
         println!("{output:?}");
         thread::sleep(Duration::from_secs(4));
         let after = sent.height.load(Relaxed);
-        println!("{before} lines, then {after}");
+        let frames = sent.frames.load(Relaxed);
+        println!("{before} lines, then {after}, in {frames} pictures");
         assert!(!sharing.is_finished(), "still sharing");
         assert!(before > 0 && after > 0 && before != after);
         stop.store(true, Relaxed);
