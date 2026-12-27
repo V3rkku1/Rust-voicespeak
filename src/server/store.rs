@@ -36,6 +36,7 @@ pub struct User {
     pub color: u32,
     pub timed_out_until: u64,
     pub badges: Vec<u32>,
+    pub bot: bool,
 }
 
 /// One stored message. `peer` is set for direct messages, `room` for the others.
@@ -89,6 +90,7 @@ pub fn matches(password: &str, hash: &str) -> bool {
 }
 
 const ROLES: [Role; 3] = [Role::Member, Role::Moderator, Role::Owner];
+const KINDS: [Kind; 3] = [Kind::Emoji, Kind::Sticker, Kind::Sound];
 const PRESENCES: [Presence; 4] = [
     Presence::Online,
     Presence::Idle,
@@ -98,7 +100,7 @@ const PRESENCES: [Presence; 4] = [
 
 /// The columns that `user` reads.
 const USER: &str = "id, name, role, banned, avatar, status, presence, bio, color, timeout,
-    (SELECT group_concat(badge) FROM (SELECT badge FROM user_badges WHERE user = users.id ORDER BY badge)), gone";
+    (SELECT group_concat(badge) FROM (SELECT badge FROM user_badges WHERE user = users.id ORDER BY badge)), gone, bot";
 
 /// Numbers that SQLite keeps as text, with commas between them.
 fn numbers(text: &str) -> Vec<u32> {
@@ -120,6 +122,7 @@ fn user(row: &Row) -> rusqlite::Result<User> {
         timed_out_until: row.get(9)?,
         badges: numbers(&row.get::<_, Option<String>>(10)?.unwrap_or_default()),
         gone: row.get(11)?,
+        bot: row.get(12)?,
     })
 }
 
@@ -195,6 +198,25 @@ CREATE TABLE votes(
 PRAGMA user_version = 5;
 ";
 
+// `starter` may name a message that is deleted. Numbers are never used again, so nothing can go wrong.
+const VERSION_6: &str = "
+ALTER TABLE users ADD bot INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD parent INTEGER REFERENCES rooms ON DELETE CASCADE;
+ALTER TABLE rooms ADD starter INTEGER;
+CREATE TABLE extras(id INTEGER PRIMARY KEY AUTOINCREMENT, kind INTEGER NOT NULL, name TEXT NOT NULL UNIQUE, file TEXT NOT NULL);
+CREATE TABLE events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, author INTEGER NOT NULL REFERENCES users, title TEXT NOT NULL, text TEXT NOT NULL,
+    start INTEGER NOT NULL, room INTEGER REFERENCES rooms ON DELETE SET NULL);
+CREATE TABLE going(
+    event INTEGER NOT NULL REFERENCES events ON DELETE CASCADE, user INTEGER NOT NULL REFERENCES users,
+    PRIMARY KEY(event, user)) WITHOUT ROWID;
+CREATE TABLE friends(
+    user INTEGER NOT NULL REFERENCES users, other INTEGER NOT NULL REFERENCES users,
+    PRIMARY KEY(user, other)) WITHOUT ROWID;
+CREATE TABLE deeds(time INTEGER NOT NULL, who INTEGER NOT NULL REFERENCES users, what TEXT NOT NULL);
+PRAGMA user_version = 6;
+";
+
 #[cfg(test)]
 pub fn create_version_3(dir: &Path) {
     let db = Connection::open(dir.join("voicespeak.db")).unwrap();
@@ -227,8 +249,10 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
         match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
-            version @ 0..=5 => {
-                let steps = [SCHEMA, VERSION_2, VERSION_3, VERSION_4, VERSION_5];
+            version @ 0..=6 => {
+                let steps = [
+                    SCHEMA, VERSION_2, VERSION_3, VERSION_4, VERSION_5, VERSION_6,
+                ];
                 let missing = steps[version..].concat();
                 db.execute_batch(&format!("BEGIN; {missing} COMMIT;"))?;
             }
@@ -260,7 +284,7 @@ impl Store {
     pub fn add_login(&self, user: u32) -> Result<String> {
         const DAYS_90: u64 = 90 * 86_400_000;
         self.db.execute(
-            "DELETE FROM logins WHERE used < ?",
+            "DELETE FROM logins WHERE used < ? AND user NOT IN (SELECT id FROM users WHERE bot)",
             [now().saturating_sub(DAYS_90)],
         )?;
         let token = random_id();
@@ -283,14 +307,14 @@ impl Store {
         Ok(())
     }
 
-    /// Refuses pictures of others, ones in a message, and large ones.
+    /// Refuses files of others, ones in a message, and large ones.
     fn check_picture(&self, user: u32, file: &str) -> Result<()> {
         let sql =
             "SELECT 1 FROM files WHERE id = ? AND owner = ? AND message IS NULL AND size <= ?";
         let key = params![file, user, MAX_AVATAR];
         match self.db.prepare(sql)?.exists(key)? {
             true => Ok(()),
-            false => Err("That picture cannot be used".into()),
+            false => Err("That file cannot be used".into()),
         }
     }
 
@@ -371,7 +395,7 @@ impl Store {
         let sql = format!("SELECT {USER}, password FROM users WHERE key = ?");
         Ok(self
             .db
-            .query_row(&sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(12)?)))
+            .query_row(&sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(13)?)))
             .optional()?)
     }
 
@@ -392,6 +416,20 @@ impl Store {
         tx.execute("INSERT INTO reads SELECT ?, 0, room, MAX(id) FROM messages WHERE room IS NOT NULL GROUP BY room", [id])?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Nothing matches the password, so only the token that this returns logs it in.
+    pub fn add_bot(&mut self, name: &str) -> Result<(u32, String)> {
+        let id = self.add_user(name, "none")?;
+        let sql = "UPDATE users SET bot = 1 WHERE id = ?";
+        self.db.execute(sql, [id])?;
+        Ok((id, self.add_login(id)?))
+    }
+
+    /// Returns the new token. The old one stops working.
+    pub fn reset_bot(&self, id: u32) -> Result<String> {
+        self.db.execute("DELETE FROM logins WHERE user = ?", [id])?;
+        self.add_login(id)
     }
 
     pub fn rename_user(&self, id: u32, name: &str) -> Result<()> {
@@ -507,7 +545,9 @@ impl Store {
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
         let mut query = self.db.prepare_cached(
-            "SELECT id, name, voice, topic, category, slow, people, roles FROM rooms ORDER BY id",
+            "SELECT r.id, r.name, r.voice, r.topic, COALESCE(p.category, r.category), r.slow, r.people,
+                COALESCE(p.roles, r.roles), r.parent, r.starter
+            FROM rooms r LEFT JOIN rooms p ON p.id = r.parent ORDER BY r.id",
         )?;
         let room = |r: &Row| {
             Ok(Room {
@@ -519,6 +559,8 @@ impl Store {
                 slow: r.get(5)?,
                 limit: r.get(6)?,
                 roles: numbers(&r.get::<_, String>(7)?),
+                parent: r.get(8)?,
+                starter: r.get(9)?,
             })
         };
         Ok(query
@@ -532,6 +574,13 @@ impl Store {
             params![name, voice, category],
         )?;
         Ok(())
+    }
+
+    pub fn add_thread(&self, name: &str, parent: u32, starter: u64) -> Result<u32> {
+        let sql =
+            "INSERT INTO rooms(name, voice, parent, starter) VALUES (?, 0, ?, ?) RETURNING id";
+        let key = params![name, parent, starter];
+        Ok(self.db.query_row(sql, key, |r| r.get(0))?)
     }
 
     pub fn edit_room(&self, r: &Room) -> Result<()> {
@@ -648,7 +697,7 @@ impl Store {
     /// Says in the first text room for everyone that somebody is new.
     pub fn add_joined(&self, user: u32) -> Result<Option<u64>> {
         let sql = "INSERT INTO messages(room, author, text, time, joined)
-            SELECT id, ?, 'joined the server', ?, 1 FROM rooms WHERE NOT voice AND roles = '' ORDER BY id LIMIT 1 RETURNING id";
+            SELECT id, ?, 'joined the server', ?, 1 FROM rooms WHERE NOT voice AND roles = '' AND parent IS NULL ORDER BY id LIMIT 1 RETURNING id";
         let id = self
             .db
             .query_row(sql, params![user, now()], |r| r.get(0))
@@ -884,6 +933,146 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    // Emoji, stickers and sounds
+
+    pub fn extras(&self) -> Result<Vec<Extra>> {
+        let sql = "SELECT id, kind, name, file FROM extras ORDER BY name";
+        let extra = |r: &Row| {
+            Ok(Extra {
+                id: r.get(0)?,
+                kind: KINDS[r.get::<_, usize>(1)?.min(KINDS.len() - 1)],
+                name: r.get(2)?,
+                file: r.get(3)?,
+            })
+        };
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_map([], extra)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn add_extra(&self, owner: u32, kind: Kind, name: &str, file: &str) -> Result<()> {
+        self.check_picture(owner, file)?;
+        let sql = "INSERT OR IGNORE INTO extras(kind, name, file) VALUES (?, ?, ?)";
+        match self.db.execute(sql, params![kind as u32, name, file])? {
+            0 => Err("That name is taken".into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn delete_extra(&self, id: u32) -> Result<()> {
+        let sql = "UPDATE files SET time = 0 WHERE id = (SELECT file FROM extras WHERE id = ?)";
+        self.db.execute(sql, [id])?;
+        self.db.execute("DELETE FROM extras WHERE id = ?", [id])?;
+        self.sweep_files()
+    }
+
+    // Events
+
+    /// Those that are over are left out.
+    pub fn events(&self) -> Result<Vec<Event>> {
+        // Nobody says when they end.
+        const LASTS: u64 = 6 * 3_600_000;
+        let mut query = self.db.prepare_cached(
+            "SELECT id, author, title, text, start, room,
+                (SELECT group_concat(user) FROM going WHERE event = events.id)
+            FROM events WHERE start > ? ORDER BY start",
+        )?;
+        let event = |r: &Row| {
+            Ok(Event {
+                id: r.get(0)?,
+                author: r.get(1)?,
+                title: r.get(2)?,
+                text: r.get(3)?,
+                start: r.get(4)?,
+                room: r.get(5)?,
+                going: numbers(&r.get::<_, Option<String>>(6)?.unwrap_or_default()),
+            })
+        };
+        Ok(query
+            .query_map([now().saturating_sub(LASTS)], event)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Changes an event, or adds one if its id is 0. The author stays.
+    pub fn save_event(&self, e: &Event) -> Result<()> {
+        let sql = "INSERT INTO events VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET title = excluded.title, text = excluded.text, start = excluded.start, room = excluded.room";
+        let key = params![e.id, e.author, e.title, e.text, e.start, e.room];
+        self.db.execute(sql, key)?;
+        Ok(())
+    }
+
+    pub fn delete_event(&self, id: u32) -> Result<()> {
+        self.db.execute("DELETE FROM events WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    pub fn set_going(&self, event: u32, user: u32, on: bool) -> Result<()> {
+        let sql = match on {
+            true => "INSERT OR IGNORE INTO going VALUES (?, ?)",
+            false => "DELETE FROM going WHERE event = ? AND user = ?",
+        };
+        self.db.execute(sql, [event, user])?;
+        Ok(())
+    }
+
+    // Friends
+
+    /// Whom this account asked, and who asked it.
+    pub fn friends(&self, me: u32) -> Result<[Vec<u32>; 2]> {
+        let find = |sql: &str| -> Result<Vec<u32>> {
+            let mut query = self.db.prepare_cached(sql)?;
+            let found = query.query_map([me], |r| r.get(0))?;
+            Ok(found.collect::<rusqlite::Result<_>>()?)
+        };
+        Ok([
+            find("SELECT other FROM friends WHERE user = ?")?,
+            find("SELECT user FROM friends WHERE other = ?")?,
+        ])
+    }
+
+    /// Ending it does so for both.
+    pub fn set_friend(&self, me: u32, other: u32, on: bool) -> Result<()> {
+        let sql = match on {
+            true => "INSERT OR IGNORE INTO friends VALUES (?1, ?2)",
+            false => {
+                "DELETE FROM friends WHERE (user = ?1 AND other = ?2) OR (user = ?2 AND other = ?1)"
+            }
+        };
+        self.db.execute(sql, [me, other])?;
+        Ok(())
+    }
+
+    // Audit log
+
+    pub fn add_deed(&self, who: u32, what: &str) -> Result<()> {
+        const DAYS_90: u64 = 90 * 86_400_000;
+        let old = now().saturating_sub(DAYS_90);
+        self.db.execute("DELETE FROM deeds WHERE time < ?", [old])?;
+        let sql = "INSERT INTO deeds VALUES (?, ?, ?)";
+        self.db.execute(sql, params![now(), who, what])?;
+        Ok(())
+    }
+
+    /// The newest ones first.
+    pub fn deeds(&self) -> Result<Vec<Deed>> {
+        let sql = "SELECT time, who, what FROM deeds ORDER BY rowid DESC LIMIT 200";
+        let deed = |r: &Row| {
+            Ok(Deed {
+                time: r.get(0)?,
+                who: r.get(1)?,
+                what: r.get(2)?,
+            })
+        };
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_map([], deed)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     // Files
 
     /// Registers a file that `path_of` already holds.
@@ -899,10 +1088,11 @@ impl Store {
         self.files.join(id)
     }
 
-    /// The message that the file belongs to, or `None` for the pictures of people and of the server.
+    /// The message that the file belongs to, or `None` for the pictures of people and what is the server's own.
     pub fn message_of(&self, id: &str) -> Result<Option<u64>> {
         let public = "SELECT 1 FROM users WHERE avatar = ?1
-            UNION SELECT 1 FROM settings WHERE key = 'icon' AND value = ?1";
+            UNION SELECT 1 FROM settings WHERE key = 'icon' AND value = ?1
+            UNION SELECT 1 FROM extras WHERE file = ?1";
         if self.db.prepare_cached(public)?.exists([id])? {
             return Ok(None);
         }
@@ -921,7 +1111,8 @@ impl Store {
         let mut query = self.db.prepare_cached(
             "SELECT id FROM files WHERE message IS NULL AND time < ?
             AND id NOT IN (SELECT avatar FROM users WHERE avatar IS NOT NULL)
-            AND id NOT IN (SELECT value FROM settings WHERE key = 'icon')",
+            AND id NOT IN (SELECT value FROM settings WHERE key = 'icon')
+            AND id NOT IN (SELECT file FROM extras)",
         )?;
         let ids = query
             .query_map([old], |r| r.get::<_, String>(0))?

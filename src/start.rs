@@ -24,6 +24,8 @@ pub enum Mode {
 /// What is typed here.
 #[derive(Default)]
 pub struct Form {
+    /// The page with the friends is open instead.
+    pub friends: bool,
     mode: Mode,
     link: String,
     /// Empty for the one that is made from the account.
@@ -251,6 +253,66 @@ impl App {
             });
             self.form(ui);
         });
+    }
+
+    /// Friends on all servers, those with a request first and then those who are here.
+    pub fn friends(&mut self, ui: &mut Ui) {
+        let mut write = None;
+        card(ui, 480.0, |ui| {
+            ui.label(theme::bold("Friends").size(24.0));
+            let mut all = vec![];
+            for (i, c) in self.connections.iter().enumerate() {
+                let (Some(net), Some(session)) = (&c.net, &c.session) else {
+                    continue;
+                };
+                let friends = session.friends().into_iter();
+                all.extend(friends.map(|(p, friend)| (friend, !p.online, p, i, net, session)));
+            }
+            all.sort_by_key(|(friend, offline, p, ..)| (*friend, *offline, &p.name));
+            if all.is_empty() {
+                note(
+                    ui,
+                    "Nobody yet. Click somebody on a server that you share, then “Add friend”.",
+                );
+            }
+            for (friend, offline, p, i, net, session) in all {
+                let size = vec2(360.0, 44.0);
+                let row = Layout::right_to_left(Align::Center);
+                ui.allocate_ui_with_layout(size, row, |ui| {
+                    let answer = |on| net.send(&ClientMsg::Friend { id: p.id, on });
+                    if friend {
+                        if ui.button("Message").clicked() {
+                            write = Some((i, p.id));
+                        }
+                    } else {
+                        if ui.button("Decline").clicked() {
+                            answer(false);
+                        }
+                        if ui.add(theme::primary(ui, "Accept")).clicked() {
+                            answer(true);
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let picture = session.picture(p.id);
+                        let picture = theme::avatar(ui, &p.name, picture, 34.0, None);
+                        let presence = (!offline).then_some(p.presence);
+                        theme::dot(ui, picture, presence, ui.visuals().window_fill);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(theme::bold(&p.name)).truncate());
+                            let server = RichText::new(&session.server.name).small();
+                            ui.add(egui::Label::new(server.color(dim(ui))).truncate());
+                        });
+                    });
+                });
+            }
+        });
+        if let Some((i, id)) = write {
+            if let Some(session) = &mut self.connections[i].session {
+                session.write_to(id);
+            }
+            self.show(i);
+        }
     }
 
     fn form(&mut self, ui: &mut Ui) {

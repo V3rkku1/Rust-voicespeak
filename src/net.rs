@@ -18,7 +18,14 @@ use voicespeak::*;
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
     Msg(ServerMsg),
-    ShareFailed(String),
+    ShareFailed {
+        camera: bool,
+        text: String,
+    },
+    /// What FFmpeg calls the connected cameras, and what people do.
+    Cameras(Vec<(String, String)>),
+    /// What GIPHY has for these words.
+    Gifs(String, Result<Vec<crate::files::Gif>, String>),
     Notice(String),
     /// The user chose this file to send.
     Picked(std::path::PathBuf),
@@ -27,6 +34,11 @@ pub enum Event {
 
 pub type Out = tokio_mpsc::Sender<Message>;
 pub type Frames = Arc<Mutex<HashMap<u32, ColorImage>>>;
+
+/// Where the camera of somebody is among the screens, which go by the number of the person.
+pub fn camera_of(id: u32) -> u32 {
+    id | 1 << 31
+}
 
 /// Dropping it, together with every clone of `out`, closes the connection.
 pub struct Net {
@@ -166,7 +178,9 @@ async fn run(
                             let voices = here.clone().map(|p| (p.id, false));
                             let sounds = here.clone().filter(|p| p.sharing).map(|p| (p.id, true));
                             mixer.keep(&voices.chain(sounds).collect::<Vec<_>>());
-                            video.keep(here.filter(|p| p.sharing).map(|p| p.id).collect());
+                            let screens = here.clone().filter(|p| p.sharing).map(|p| p.id);
+                            let cameras = here.filter(|p| p.camera).map(|p| camera_of(p.id));
+                            video.keep(screens.chain(cameras).collect());
                         }
                         _ => {}
                     }
@@ -177,6 +191,9 @@ async fn run(
                     let id = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
                     match data[0] {
                         VOICE | SOUND => mixer.push((id, data[0] == SOUND), &data[5..]),
+                        kind @ (CAMERA | CAMERA_KEY) => {
+                            video.push(camera_of(id), kind == CAMERA_KEY, data[5..].to_vec());
+                        }
                         kind => video.push(id, kind == VIDEO_KEY, data[5..].to_vec()),
                     }
                 }

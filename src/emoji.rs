@@ -1,5 +1,5 @@
 //! Color emoji. The fonts have only plain ones, so these are pictures cut out of one sheet.
-// Skipped: skin tones, which are shown without, and servers' own emoji.
+// Skipped: skin tones, which are shown without.
 use crate::theme::{dim, heading};
 use eframe::egui::{
     self, Button, Color32, ColorImage, Context, Image, Margin, Rect, Response, RichText, Sense,
@@ -112,15 +112,19 @@ pub fn search(part: &str) -> Vec<usize> {
     found
 }
 
+/// The emoji with this name, without colons.
+pub fn named(name: &str) -> Option<&'static Emoji> {
+    ALL.iter().find(|e| e.names.split(' ').any(|n| n == name))
+}
+
 /// Turns `:fire:` into the emoji.
 pub fn replace_names(text: &str) -> String {
     let (mut out, mut rest) = (String::new(), text);
     while let Some((before, after)) = rest.split_once(':') {
         out += before;
-        let named = after.split_once(':').and_then(|(name, after)| {
-            let emoji = ALL.iter().find(|e| e.names.split(' ').any(|n| n == name))?;
-            Some((emoji.text, after))
-        });
+        let named = after
+            .split_once(':')
+            .and_then(|(name, after)| Some((named(name)?.text, after)));
         match named {
             Some((emoji, after)) => {
                 out += emoji;
@@ -181,13 +185,32 @@ pub fn button(ui: &mut Ui, index: usize, size: f32, label: &str) -> Response {
     response.on_hover_text(label)
 }
 
-/// Everything to choose from. Returns what was clicked.
-pub fn picker(ui: &mut Ui, part: &mut String) -> Option<&'static str> {
-    const COLUMNS: usize = 9;
-    const CELL: f32 = 40.0;
-    ui.set_width(COLUMNS as f32 * CELL + 12.0);
+/// A button with a picture of the server, or with nothing while it loads.
+pub fn own_button(
+    ui: &mut Ui,
+    picture: Option<&TextureHandle>,
+    size: f32,
+    label: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        let fill = ui.visuals().widgets.hovered.bg_fill;
+        ui.painter().rect_filled(rect, 6, fill);
+    }
+    if let Some(picture) = picture {
+        let inside = rect.shrink(size * 0.1);
+        let own = picture.size_vec2();
+        let fit = own * (inside.width() / own.x).min(inside.height() / own.y);
+        Image::new(picture).paint_at(ui, Rect::from_center_size(rect.center(), fit));
+    }
+    response.on_hover_text(label)
+}
+
+/// Where a part of a name is typed. Tells whether Enter was pressed.
+pub fn search_field(ui: &mut Ui, part: &mut String, hint: &str) -> bool {
     let edit = TextEdit::singleline(part)
-        .hint_text("Find the perfect emoji")
+        .hint_text(hint)
         .desired_width(f32::INFINITY);
     let edit = ui.add(edit.margin(Margin::symmetric(10, 8)));
     // Before the focus comes back, which hides that Enter took it.
@@ -195,6 +218,19 @@ pub fn picker(ui: &mut Ui, part: &mut String) -> Option<&'static str> {
     if ui.memory(|m| m.focused().is_none()) {
         edit.request_focus();
     }
+    enter
+}
+
+/// Everything to choose from. Returns what was clicked. `own` are the ones of the server, with their names.
+pub fn picker(
+    ui: &mut Ui,
+    part: &mut String,
+    own: &[(String, Option<TextureHandle>)],
+) -> Option<String> {
+    const COLUMNS: usize = 9;
+    const CELL: f32 = 40.0;
+    ui.set_width(COLUMNS as f32 * CELL + 12.0);
+    let enter = search_field(ui, part, "Find the perfect emoji");
     let groups: Vec<(&str, Vec<usize>)> = if part.trim().is_empty() {
         let of = |g| (0..ALL.len()).filter(|i| ALL[*i].group == g).collect();
         GROUPS
@@ -205,15 +241,30 @@ pub fn picker(ui: &mut Ui, part: &mut String) -> Option<&'static str> {
     } else {
         vec![("Found", search(part))]
     };
-    if groups[0].1.is_empty() {
+    let wanted = part.trim().trim_matches(':').to_lowercase();
+    let own: Vec<_> = own.iter().filter(|(n, _)| n.contains(&wanted)).collect();
+    if groups[0].1.is_empty() && own.is_empty() {
         ui.label(RichText::new("No emoji has that name").color(dim(ui)));
     }
     let mut chosen = None;
     if enter {
-        chosen = groups[0].1.first().map(|i| ALL[*i].text);
+        let first = groups[0].1.first().map(|i| ALL[*i].text.to_string());
+        chosen = own.first().map(|(name, _)| format!(":{name}:")).or(first);
     }
     let area = egui::ScrollArea::vertical().auto_shrink(false);
     area.id_salt(part.is_empty()).show(ui, |ui| {
+        if !own.is_empty() {
+            heading(ui, "This server");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                for (name, picture) in own {
+                    let name = format!(":{name}:");
+                    if own_button(ui, picture.as_ref(), CELL, &name).clicked() {
+                        chosen = Some(name);
+                    }
+                }
+            });
+        }
         for (name, all) in groups {
             heading(ui, name);
             let rows = all.len().div_ceil(COLUMNS);
@@ -235,7 +286,7 @@ pub fn picker(ui: &mut Ui, part: &mut String) -> Option<&'static str> {
                 ui.painter().rect_filled(cell, 6, fill);
                 image(ui, i, 30.0).paint_at(ui, cell.shrink(5.0));
                 if response.on_hover_text(name).clicked() {
-                    chosen = Some(ALL[i].text);
+                    chosen = Some(ALL[i].text.into());
                 }
             }
         }

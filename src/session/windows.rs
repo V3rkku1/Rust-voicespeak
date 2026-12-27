@@ -20,15 +20,35 @@ pub struct Floating {
     pub corner: Align2,
     /// What is typed to find an emoji.
     part: String,
+    /// Emoji, GIFs or stickers.
+    tab: usize,
     /// The click that opened it is not one next to it.
     fresh: bool,
 }
 
-/// What the owner changes in the settings of the server.
+/// What changes in the settings of the server.
 pub struct Managing {
     tab: usize,
     name: String,
     badge: Option<Badge>,
+    gif_key: String,
+    /// Names of new things.
+    pub extra: String,
+    pub bot: String,
+    /// The channel that the shown address of a bot writes to.
+    pub hook: Option<u32>,
+    /// The audit log was asked for since its page was opened.
+    asked: bool,
+}
+
+/// A page of these settings.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Overview,
+    Roles,
+    Extras,
+    Bots,
+    Log,
 }
 
 /// A poll that is being written.
@@ -105,7 +125,13 @@ const SLOW: [(u32, &str); 11] = [
 ];
 
 /// A field with its name above.
-fn field(ui: &mut Ui, label: &str, value: &mut String, limit: usize, hint: &str) -> egui::Response {
+pub fn field(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    limit: usize,
+    hint: &str,
+) -> egui::Response {
     ui.add_space(6.0);
     let label = ui.label(bold(label).small().color(dim(ui)));
     let edit = egui::TextEdit::singleline(value)
@@ -123,8 +149,10 @@ impl Session {
             at,
             corner,
             part: String::new(),
+            tab: 0,
             fresh: true,
         });
+        self.retry_gifs();
     }
 
     pub fn floating(&mut self, ctx: &egui::Context, env: &Env) {
@@ -144,7 +172,7 @@ impl Session {
                         .inner_margin(12)
                         .show(ui, |ui| {
                             ui.set_max_height(380.0);
-                            self.pick_emoji(ui, env, message, &mut float.part)
+                            self.pick_emoji(ui, env, message, &mut float.part, &mut float.tab)
                         })
                         .inner
                 }
@@ -179,14 +207,32 @@ impl Session {
         env: &Env,
         message: Option<u64>,
         part: &mut String,
+        tab: &mut usize,
     ) -> bool {
-        let Some(emoji) = emoji::picker(ui, part) else {
+        // An edited message stays text.
+        if message.is_none() && self.editing.is_none() {
+            ui.horizontal(|ui| {
+                for (i, name) in ["Emoji", "GIFs", "Stickers"].into_iter().enumerate() {
+                    if ui.selectable_value(tab, i, name).changed() {
+                        part.clear();
+                    }
+                }
+            });
+        }
+        match tab {
+            1 => return self.gif_page(ui, part),
+            2 => return self.sticker_page(ui, env),
+            _ => {}
+        }
+        let codes = self.codes().into_iter();
+        let own = codes.map(|c| (c.trim_matches(':').to_string(), self.own_picture(&c)));
+        let Some(emoji) = emoji::picker(ui, part, &own.collect::<Vec<_>>()) else {
             return false;
         };
         match message {
-            Some(id) => react(env, id, emoji),
+            Some(id) => react(env, id, &emoji),
             None => {
-                self.draft().push_str(emoji);
+                self.draft().push_str(&emoji);
                 self.cursor_to_end(ui.ctx());
             }
         }
@@ -223,6 +269,13 @@ impl Session {
         }
         if menu_item(ui, "Reply", "↩", None) {
             action = Some(Action::Reply(id));
+        }
+        let parent =
+            matches!(place, Place::Room(id) if self.room(id).is_some_and(|r| r.parent.is_none()));
+        if parent && self.thread_of(id).is_none() && menu_item(ui, "Create thread", "💬", None) {
+            let name: String = chat.text.chars().filter(|c| !c.is_control()).collect();
+            self.naming = Some((id, name.chars().take(MAX_NAME).collect()));
+            return true;
         }
         if menu_item(ui, "Copy text", "📋", None) {
             ui.ctx().copy_text(chat.text.clone());
@@ -284,9 +337,10 @@ impl Session {
                 let name = bold(&p.name).size(20.0);
                 ui.label(name.color(name_color(ui, self.color(&p))));
                 crown(ui, &p);
+                bot_tag(ui, &p);
             });
             if !p.status.is_empty() {
-                text::show(ui, &p.status, &[]);
+                self.plain_text(ui, &p.status);
             }
             if p.timed_out_until > now() {
                 let text = format!("Timed out, {}", left(p.timed_out_until));
@@ -298,7 +352,7 @@ impl Session {
             if !p.bio.is_empty() {
                 ui.separator();
                 heading(ui, "About me");
-                text::show(ui, &p.bio, &[]);
+                self.plain_text(ui, &p.bio);
             }
             self.badges_of(ui, env, &p);
             ui.separator();
@@ -384,10 +438,10 @@ impl Session {
         let wide = vec2(ui.available_width(), 34.0);
         let message = primary(ui, "Message");
         if ui.add_sized(wide, message).clicked() {
-            self.open_dm(p.id);
-            self.show(View::Chat(Place::Dm(p.id)));
+            self.write_to(p.id);
             return true;
         }
+        self.friend_menu(ui, env, p);
         if p.online {
             self.wants.extend(volumes(ui, env, p));
         }
@@ -402,7 +456,7 @@ impl Session {
                 false => self.quiet.people.insert(p.id),
             };
         }
-        if self.role() == Role::Owner && !p.gone {
+        if self.role() == Role::Owner && !p.gone && !p.bot {
             let (label, role) = match p.role {
                 Role::Member => ("Make moderator", Role::Moderator),
                 _ => ("Make regular member", Role::Member),
@@ -462,10 +516,14 @@ impl Session {
             return;
         };
         let new = room.id == 0;
+        // It goes with its channel, also in who can see it.
+        let thread = room.parent.is_some();
         let modal = egui::Modal::new("channel".into()).show(ctx, |ui| {
             ui.set_width(440.0);
             let title = if new {
                 "Create channel"
+            } else if thread {
+                "Edit thread"
             } else {
                 "Edit channel"
             };
@@ -488,7 +546,9 @@ impl Session {
                 category: String::new(),
                 ..room.clone()
             });
-            field(ui, "Category", &mut room.category, MAX_NAME, &standard);
+            if !thread {
+                field(ui, "Category", &mut room.category, MAX_NAME, &standard);
+            }
             if !new && !room.voice {
                 let hint = "Let everyone know how to use this channel";
                 field(ui, "Channel topic", &mut room.topic, MAX_TOPIC, hint);
@@ -513,17 +573,18 @@ impl Session {
                 };
                 ui.add(egui::Slider::new(&mut room.limit, 0..=MAX_LIMIT).custom_formatter(shown));
             }
-            if !new {
+            if !new && !thread {
                 self.choose_audience(ui, &mut room.roles);
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let red = alert(ui);
-                if !new
-                    && ui
-                        .button(RichText::new("Delete channel").color(red))
-                        .clicked()
-                {
+                let delete = if thread {
+                    "Delete thread"
+                } else {
+                    "Delete channel"
+                };
+                if !new && ui.button(RichText::new(delete).color(red)).clicked() {
                     self.ask = Some(Ask::DeleteRoom(room.id));
                     return true;
                 }
@@ -708,18 +769,60 @@ impl Session {
             tab: 0,
             name: self.server.name.clone(),
             badge: None,
+            gif_key: self.server.gif_key.clone(),
+            extra: String::new(),
+            bot: String::new(),
+            hook: None,
+            asked: false,
         });
+        // Only those who just made it see it.
+        self.token = None;
+    }
+
+    /// The settings that this user can change.
+    pub fn tabs(&self) -> Vec<(Page, &'static str)> {
+        let owner = self.role() == Role::Owner;
+        let all = [
+            (Page::Overview, "Overview", owner),
+            (Page::Roles, "Roles", owner),
+            (Page::Extras, "Emoji and sounds", self.may(MANAGE_EXTRAS)),
+            (Page::Bots, "Bots", owner),
+            (Page::Log, "Audit log", self.may(MODERATE_PEOPLE)),
+        ];
+        let allowed = all.into_iter().filter(|(.., may)| *may);
+        allowed.map(|(page, name, _)| (page, name)).collect()
     }
 
     pub fn server_window(&mut self, ctx: &egui::Context, env: &Env) {
         let Some(mut m) = self.managing.take() else {
             return;
         };
-        let tabs = [(self.server.name.as_str(), "Overview"), ("", "Roles")];
-        let mut tab = m.tab;
-        let close = pages(ctx, "server settings", &tabs, &mut tab, |ui, tab| {
-            if tab == 1 {
-                return self.roles_page(ui, env, &mut m.badge);
+        let tabs = self.tabs();
+        // The permission was taken away meanwhile.
+        if tabs.is_empty() {
+            return;
+        }
+        let title = self.server.name.clone();
+        let group = |i| if i == 0 { title.as_str() } else { "" };
+        let names = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name))| (group(i), *name));
+        let mut tab = m.tab.min(tabs.len() - 1);
+        let names: Vec<_> = names.collect();
+        let close = pages(ctx, "server settings", &names, &mut tab, |ui, tab| {
+            let page = tabs[tab].0;
+            if page != Page::Log {
+                m.asked = false;
+            } else if !std::mem::replace(&mut m.asked, true) {
+                env.net.send(&ClientMsg::Log);
+            }
+            match page {
+                Page::Overview => {}
+                Page::Roles => return self.roles_page(ui, env, &mut m.badge),
+                Page::Extras => return self.extras_page(ui, env, &mut m),
+                Page::Bots => return self.bots_page(ui, env, &mut m),
+                Page::Log => return self.log_page(ui),
             }
             heading(ui, "Server picture");
             ui.horizontal(|ui| {
@@ -739,6 +842,7 @@ impl Session {
                 let name = m.name.clone();
                 env.net.send(&ClientMsg::RenameServer { name });
             }
+            self.gif_key(ui, env, &mut m.gif_key);
         });
         m.tab = tab;
         if !close {

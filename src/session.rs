@@ -1,12 +1,14 @@
 //! Everything on screen while connected.
+mod extras;
 mod windows;
 
 use crate::{
     audio::{self, Controls, SPEAKING},
+    clip::{self, Player, Recorder},
     emoji,
     files::{Files, Preview, is_image, size},
-    net::Net,
-    screen::{Quality, Share},
+    net::{self, Net, camera_of},
+    screen::{Quality, Share, What},
     settings::{Settings, percent, quality},
     text,
     theme::{
@@ -19,6 +21,7 @@ use eframe::egui::{
     self, Align, Align2, AtomExt as _, Color32, FontId, Frame, Layout, Margin, Popup,
     PopupCloseBehavior, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, pos2, vec2,
 };
+use extras::{Gifs, Plan, bot_tag};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -67,6 +70,8 @@ pub enum Want {
     /// Remember this screen quality.
     Quality(Quality),
     Chime(&'static [f32]),
+    /// Play this sound of the server into the call.
+    Sound(String),
 }
 
 struct Screen {
@@ -93,6 +98,8 @@ enum Action {
     Older,
     Save(FileInfo),
     Zoom(FileInfo),
+    Play(FileInfo),
+    Go(View),
     /// Opens this at a place on screen.
     Open(Float, egui::Pos2, Align2),
 }
@@ -166,14 +173,39 @@ pub struct Session {
     call: Option<[audio::Running; 2]>,
     call_opened: Instant,
     share: Option<Share>,
+    camera: Option<Share>,
+    /// To choose from: what FFmpeg calls them, and what people do.
+    cameras: Vec<(String, String)>,
     /// Screens to choose from while the share window is open, and the choices made there.
     picker: Vec<Screen>,
     picked: usize,
     quality: Quality,
     /// The enlarged screen covers the monitor.
     full: bool,
+    /// By the number of the person, and cameras by `camera_of` that.
     screens: HashMap<u32, egui::TextureHandle>,
     enlarged: Option<u32>,
+    /// The message that a thread is being created for, and the name of the thread.
+    naming: Option<(u64, String)>,
+    /// The same message until the thread is there, to go to it.
+    opening: Option<u64>,
+    events: Vec<Event>,
+    events_open: bool,
+    /// The event being written.
+    plan: Option<Plan>,
+    /// Events that the user was told about when they began.
+    reminded: HashSet<u32>,
+    gifs: Gifs,
+    recorder: Option<Recorder>,
+    /// The sound file that plays.
+    player: Option<Player>,
+    /// Whom the user asked to be friends, and who asked the user. Friends are in both.
+    friends: (Vec<u32>, Vec<u32>),
+    friends_known: bool,
+    /// The audit log.
+    deeds: Vec<Deed>,
+    /// A bot whose token was just made.
+    token: Option<(u32, String)>,
 }
 
 fn now() -> u64 {
@@ -295,9 +327,8 @@ fn grid(area: Rect, n: usize) -> Vec<Rect> {
 }
 
 fn first_room(rooms: &[Room]) -> View {
-    View::Chat(Place::Room(
-        rooms.iter().find(|r| !r.voice).map_or(0, |r| r.id),
-    ))
+    let text = |r: &&Room| !r.voice && r.parent.is_none();
+    View::Chat(Place::Room(rooms.iter().find(text).map_or(0, |r| r.id)))
 }
 
 impl Session {
@@ -355,12 +386,27 @@ impl Session {
             call: None,
             call_opened: Instant::now(),
             share: None,
+            camera: None,
+            cameras: vec![],
             picker: vec![],
             picked: 0,
             quality: Quality::default(),
             full: false,
             screens: HashMap::new(),
             enlarged: None,
+            naming: None,
+            opening: None,
+            events: vec![],
+            events_open: false,
+            plan: None,
+            reminded: HashSet::new(),
+            gifs: Gifs::default(),
+            recorder: None,
+            player: None,
+            friends: Default::default(),
+            friends_known: false,
+            deeds: vec![],
+            token: None,
         }
     }
 
@@ -392,6 +438,11 @@ impl Session {
                 {
                     self.show(first_room(&self.rooms));
                 }
+                let new = self.opening.and_then(|m| self.thread_of(m));
+                if let Some(id) = new.map(|r| r.id) {
+                    self.opening = None;
+                    self.show(View::Chat(Place::Room(id)));
+                }
             }
             ServerMsg::People(people) => {
                 let before = self.voice_room();
@@ -410,7 +461,7 @@ impl Session {
                 }
                 // Leaving by ourselves closes the call first, so this was not our doing.
                 if before.is_some() && self.voice_room().is_none() && self.in_call() {
-                    (self.call, self.share) = (None, None);
+                    (self.call, self.share, self.camera) = (None, None, None);
                     self.notice("You were disconnected from the voice channel");
                 }
             }
@@ -484,8 +535,19 @@ impl Session {
                 if self.in_call() && self.voice_room().is_none() {
                     self.call = None;
                 }
+                self.opening = None;
                 self.notice(text);
             }
+            ServerMsg::Sound { id, by } => {
+                let sound = self.server.extras.iter().find(|e| e.id == id);
+                if let Some(sound) = sound.filter(|_| !self.quiet.people.contains(&by)) {
+                    self.wants.push(Want::Sound(sound.file.clone()));
+                }
+            }
+            ServerMsg::Events(events) => self.events = events,
+            ServerMsg::Friends { asked, asked_by } => self.receive_friends(asked, asked_by),
+            ServerMsg::BotToken { id, token } => self.token = Some((id, token)),
+            ServerMsg::Log(deeds) => self.deeds = deeds,
             ServerMsg::Welcome { .. } | ServerMsg::Error(_) => {}
         }
     }
@@ -597,7 +659,7 @@ impl Session {
         self.person(self.me).map_or(Role::Member, |p| p.role)
     }
 
-    fn picture(&self, id: u32) -> Option<egui::TextureHandle> {
+    pub fn picture(&self, id: u32) -> Option<egui::TextureHandle> {
         match self.files.preview(self.person(id)?.avatar.as_ref()?) {
             Preview::Ready(picture) => Some(picture),
             _ => None,
@@ -625,6 +687,7 @@ impl Session {
         }
         self.reply = None;
         self.attached = None;
+        self.recorder = None;
         self.search.clear();
         self.pins = false;
         self.jump = None;
@@ -665,6 +728,8 @@ impl Session {
     fn open_audio(&mut self, net: &Net, settings: &Settings, controls: &Arc<Controls>) -> bool {
         self.call = None;
         self.call_opened = Instant::now();
+        // What the last call did not play to its end.
+        net.mixer.clips.lock().unwrap().clear();
         controls.failed.store(false, Relaxed);
         let mic = audio::open_mic(&settings.mic, Some(net.out.clone()), controls.clone());
         let speakers =
@@ -690,6 +755,7 @@ impl Session {
             return self.notice("That channel is full");
         }
         self.stop_share(env.net);
+        self.stop_camera(env.net);
         if self.in_call() || self.open_audio(env.net, env.settings, env.controls) {
             env.net.send(&ClientMsg::Voice { room: Some(room) });
         }
@@ -697,6 +763,7 @@ impl Session {
 
     pub fn leave_voice(&mut self, net: &Net) {
         self.stop_share(net);
+        self.stop_camera(net);
         self.call = None;
         net.send(&ClientMsg::Voice { room: None });
     }
@@ -730,12 +797,13 @@ impl Session {
         net.send(&ClientMsg::Share { on: true });
         let outs = [net.out.clone(), net.video.clone()];
         let events = net.events_tx.clone();
-        self.share = Some(Share::start(id, quality, outs, events, ctx.clone()));
+        let (what, own) = (What::Screen(id), (self.me, net.frames.clone()));
+        self.share = Some(Share::start(what, quality, outs, events, ctx.clone(), own));
     }
 
     /// Applies a changed quality to a running share.
     pub fn restart_share(&mut self, net: &Net, ctx: &egui::Context, quality: Quality) {
-        if let Some(id) = self.share.take().map(|s| s.monitor) {
+        if let Some(What::Screen(id)) = self.share.take().map(|s| s.what.clone()) {
             self.start_share(net, ctx, id, quality);
         }
     }
@@ -775,10 +843,10 @@ impl Session {
         self.v_down = v_down || pasted || self.v_down && !v_up;
         let room = self.voice_room();
         self.screens.retain(|id, _| {
-            self.people
-                .iter()
-                .any(|p| p.id == *id && p.sharing && p.voice == room)
+            let sends = |p: &Person| p.sharing && p.id == *id || p.camera && camera_of(p.id) == *id;
+            self.people.iter().any(|p| p.voice == room && sends(p))
         });
+        self.check_player();
         self.typing
             .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(4));
         // Speaking rings follow the audio threads; message ages only need a slow tick.
@@ -813,7 +881,7 @@ impl Session {
                 .default_size(size)
                 .size_range(190.0..=340.0)
         };
-        side(egui::Panel::left("rooms"), 240.0).show(ui, |ui| self.sidebar(ui, env));
+        side(egui::Panel::left("rooms"), 256.0).show(ui, |ui| self.sidebar(ui, env));
         if !self.hide_people {
             side(egui::Panel::right("people"), 240.0).show(ui, |ui| self.people_list(ui, env));
         }
@@ -832,6 +900,9 @@ impl Session {
         self.channel_window(&ctx, env);
         self.server_window(&ctx, env);
         self.poll_window(&ctx, env);
+        self.thread_window(&ctx, env);
+        self.events_window(&ctx, env);
+        self.camera_window(&ctx, env);
         self.floating(&ctx, env);
     }
 
@@ -892,8 +963,9 @@ impl Session {
                 ui.add(egui::Separator::default().spacing(4.0).grow(8.0));
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let mark = |glyph| RichText::new(glyph).color(dim(ui));
-                let [invite, go] = [mark("👤"), mark("🔍")];
+                let faint = dim(ui);
+                let mark = |glyph| RichText::new(glyph).color(faint);
+                let [invite, go, events_mark] = [mark("👤"), mark("🔍"), mark("📅")];
                 if row(ui, invite, "Invite friends", false, false, 0).clicked() {
                     self.wants.push(Want::Invite);
                 }
@@ -903,6 +975,13 @@ impl Session {
                     row(ui, go, "Go to a channel or person", false, false, 0).on_hover_text(hint);
                 if go.clicked() || ui.input_mut(|i| i.consume_shortcut(&key)) {
                     self.going = Some(String::new());
+                }
+                let events = match self.events.len() {
+                    0 => "Events".into(),
+                    n => format!("Events — {n}"),
+                };
+                if row(ui, events_mark, &events, self.events_open, false, 0).clicked() {
+                    self.events_open = true;
                 }
                 ui.add(egui::Separator::default().spacing(16.0).grow(8.0));
                 egui::ScrollArea::vertical().show(ui, |ui| self.room_list(ui, env));
@@ -943,7 +1022,7 @@ impl Session {
             if menu_item(ui, label, "🔇", None) {
                 self.quiet.all = !self.quiet.all;
             }
-            if self.role() == Role::Owner && menu_item(ui, "Server settings", "⚙", None) {
+            if !self.tabs().is_empty() && menu_item(ui, "Server settings", "⚙", None) {
                 self.manage();
             }
             if self.may(MANAGE_ROOMS) && menu_item(ui, "Create channel", "+", None) {
@@ -967,7 +1046,7 @@ impl Session {
         let mut go = None;
         ui.spacing_mut().item_spacing.y = 2.0;
         let mut categories: Vec<(String, Vec<Room>)> = vec![];
-        for room in &self.rooms {
+        for room in self.rooms.iter().filter(|r| r.parent.is_none()) {
             let name = category_name(room);
             match categories.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, rooms)) => rooms.push(room.clone()),
@@ -1003,6 +1082,15 @@ impl Session {
             });
             for room in rooms {
                 go = self.room_row(ui, env, &room, folded).or(go);
+                for thread in self.threads_below(&room, folded) {
+                    let margin = Margin {
+                        left: 20,
+                        ..Margin::ZERO
+                    };
+                    let row = Frame::new().inner_margin(margin);
+                    let row = row.show(ui, |ui| self.room_row(ui, env, &thread, false));
+                    go = row.inner.or(go);
+                }
             }
             ui.add_space(10.0);
         }
@@ -1044,6 +1132,7 @@ impl Session {
         let place = Place::Room(room.id);
         let (glyph, view) = match room.voice {
             true => ("🔊", View::Voice(room.id)),
+            false if room.parent.is_some() => ("💬", View::Chat(place)),
             false if room.roles.is_empty() => ("#", View::Chat(place)),
             false => ("🔒", View::Chat(place)),
         };
@@ -1142,6 +1231,7 @@ impl Session {
             }
             let rooms = self.rooms.iter().map(|r| match r.voice {
                 true => ("🔊", &r.name, View::Voice(r.id)),
+                false if r.parent.is_some() => ("💬", &r.name, View::Chat(Place::Room(r.id))),
                 false => ("#", &r.name, View::Chat(Place::Room(r.id))),
             });
             let people = self.others();
@@ -1326,6 +1416,7 @@ impl Session {
     fn person_row(&mut self, ui: &mut Ui, env: &Env, p: &Person) {
         let place = p.voice.map(|v| format!("In {}", self.room_name_of(v)));
         let status = Some(p.status.as_str()).filter(|s| !s.is_empty());
+        let status = status.or(p.bot.then_some("Bot"));
         let detail = place.as_deref().or(status).unwrap_or_default();
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
@@ -1429,8 +1520,13 @@ impl Session {
         self.mark_read(ui, env, place);
         let (title, topic) = match place {
             Place::Room(id) => {
-                let topic = self.room(id).map_or(String::new(), |r| r.topic.clone());
-                (("#", self.room_name_of(id).to_string()), topic)
+                let room = self.room(id).cloned().unwrap_or_default();
+                let mark = if room.parent.is_some() { "💬" } else { "#" };
+                let topic = match room.parent.filter(|_| room.topic.is_empty()) {
+                    Some(parent) => format!("Thread in #{}", self.room_name_of(parent)),
+                    None => room.topic,
+                };
+                ((mark, room.name), topic)
             }
             Place::Dm(peer) => {
                 let status = self
@@ -1555,6 +1651,8 @@ impl Session {
                 return;
             }
             Action::Save(file) => return self.files.save(&file),
+            Action::Play(file) => return self.play(env, &file.id),
+            Action::Go(view) => self.go(env, view),
             Action::Zoom(file) => {
                 self.zoomed = Some(file);
                 return;
@@ -1619,7 +1717,12 @@ impl Session {
         let compact = look(ui).compact;
         let names = self.people.iter().map(|p| p.name.as_str());
         let badges = self.server.badges.iter().map(|b| b.name.as_str());
-        let names: Vec<_> = names.chain(badges).chain(text::ALL).collect();
+        let codes = self.codes();
+        let codes = codes.iter().map(String::as_str);
+        let known = text::Known {
+            names: names.chain(badges).chain(text::ALL).chain(codes).collect(),
+            picture: &|code| self.own_picture(code),
+        };
         for chat in chats.iter().filter(|c| c.pinned || !self.pins) {
             // Messages sent close together share one heading.
             let day = local(chat.time).date_naive();
@@ -1662,7 +1765,7 @@ impl Session {
                                 ui.label(RichText::new(text).small().color(dim(ui)));
                             });
                         }
-                        false => self.message(ui, chat, follows, &names, action),
+                        false => self.message(ui, chat, follows, &known, action),
                     });
                 });
             let rect = row.response.rect;
@@ -1720,8 +1823,18 @@ impl Session {
         let (title, text) = match place {
             Place::Room(id) => {
                 let name = self.room_name_of(id);
-                let text = format!("This is the start of the #{name} channel.");
-                (format!("Welcome to #{name}!"), text)
+                let parent = self.room(id).and_then(|r| r.parent.zip(r.starter));
+                if let Some((parent, starter)) = parent {
+                    let about = self.find(Place::Room(parent), starter);
+                    let about = about.filter(|c| !c.text.is_empty());
+                    let about = about.map(|c| format!(" {}: {}", self.name(c.author), c.text));
+                    let room = self.room_name_of(parent);
+                    let about = about.unwrap_or_default();
+                    (name.into(), format!("A thread in #{room}.{about}"))
+                } else {
+                    let text = format!("This is the start of the #{name} channel.");
+                    (format!("Welcome to #{name}!"), text)
+                }
             }
             Place::Dm(peer) => {
                 let name = self.name(peer);
@@ -1733,14 +1846,16 @@ impl Session {
         frame.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             match place {
-                Place::Room(_) => {
+                Place::Room(id) => {
                     let (rect, _) = ui.allocate_exact_size(vec2(68.0, 68.0), Sense::hover());
                     let fill = ui.visuals().widgets.active.bg_fill;
                     let center = Align2::CENTER_CENTER;
                     let font = FontId::proportional(42.0);
                     let painter = ui.painter();
                     painter.circle_filled(rect.center(), 34.0, fill);
-                    painter.text(rect.center(), center, "#", font, ui.visuals().text_color());
+                    let thread = self.room(id).is_some_and(|r| r.parent.is_some());
+                    let mark = if thread { "💬" } else { "#" };
+                    painter.text(rect.center(), center, mark, font, ui.visuals().text_color());
                 }
                 Place::Dm(peer) => {
                     avatar(ui, self.name(peer), self.picture(peer), 68.0, None);
@@ -1756,7 +1871,7 @@ impl Session {
         ui: &mut Ui,
         chat: &Chat,
         follows: bool,
-        names: &[&str],
+        known: &text::Known,
         action: &mut Option<Action>,
     ) {
         const GAP: f32 = 16.0;
@@ -1835,11 +1950,18 @@ impl Session {
                         let name = bold(author).color(theme::name_color(ui, color));
                         let name = ui.add(egui::Label::new(name).selectable(false));
                         profile(ui, name.rect, "name");
+                        if let Some(p) = self.person(chat.author) {
+                            bot_tag(ui, p);
+                        }
                         ui.label(RichText::new(when(chat.time)).small().color(dim(ui)));
                     });
                 }
-                if !chat.text.is_empty() {
-                    text::show(ui, &chat.text, names);
+                if let Some(sticker) = self.sticker(&chat.text) {
+                    let sticker = egui::Image::new(&sticker);
+                    let sticker = sticker.max_size(vec2(160.0, 160.0)).alt_text(&chat.text);
+                    ui.add(sticker).on_hover_text(&chat.text);
+                } else if !chat.text.is_empty() {
+                    text::show(ui, &chat.text, known);
                 }
                 if let Some(file) = &chat.file {
                     self.file(ui, file, action);
@@ -1857,6 +1979,15 @@ impl Session {
                     ui.label(RichText::new(marks).small().color(dim(ui)));
                 }
                 self.reactions(ui, chat, action);
+                if let Some(thread) = self.thread_of(chat.id) {
+                    let name = format!("💬 {}", thread.name);
+                    let name = RichText::new(name).color(accent(ui));
+                    let button = egui::Button::new(name).truncate();
+                    if ui.add(button).on_hover_text("Open the thread").clicked() {
+                        let place = Place::Room(thread.id);
+                        *action = Some(Action::Go(View::Chat(place)));
+                    }
+                }
             });
             if opened.is_some() {
                 *action = opened;
@@ -1889,6 +2020,9 @@ impl Session {
                 }
                 Preview::Failed => {}
             }
+        }
+        if clip::is_sound(&file.name) {
+            return self.sound(ui, file, action);
         }
         let label = format!("📄 {}  {}", file.name, size(file.size));
         if ui
@@ -1924,9 +2058,14 @@ impl Session {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for (emoji, who) in all {
                 let count = RichText::new(who.len().to_string()).small().strong();
-                let button = match emoji::whole(emoji) {
-                    Some(i) => egui::Button::new((emoji::image(ui, i, 18.0), count)),
-                    None => egui::Button::new((emoji, count)),
+                let button = match (emoji::whole(emoji), self.own_picture(emoji)) {
+                    (Some(i), _) => egui::Button::new((emoji::image(ui, i, 18.0), count)),
+                    (_, Some(own)) => {
+                        let own = egui::Image::from_texture(&own);
+                        let own = own.fit_to_exact_size(vec2(18.0, 18.0));
+                        egui::Button::new((own, count))
+                    }
+                    _ => egui::Button::new((emoji, count)),
                 };
                 let mine = who.contains(&self.me);
                 let mut button = button.corner_radius(8).selected(mine);
@@ -2026,8 +2165,14 @@ impl Session {
                 }
             }
         }
+        if self.recording(ui, place) {
+            return;
+        }
         let suggesting = self.suggest(ui, place);
         let hint = match place {
+            Place::Room(id) if self.room(id).is_some_and(|r| r.parent.is_some()) => {
+                format!("Message {}", self.room_name_of(id))
+            }
             Place::Room(id) => format!("Message #{}", self.room_name_of(id)),
             Place::Dm(peer) => format!("Message @{}", self.name(peer)),
         };
@@ -2037,13 +2182,19 @@ impl Session {
                 let editing = self.editing.is_some();
                 let more = ui.add_enabled_ui(!editing, |ui| {
                     // The top alignment would move the picture inside the button too.
-                    ui.horizontal(|ui| icon(ui, "+", "Upload a file or make a poll", None, 32.0))
+                    ui.horizontal(|ui| icon(ui, "+", "Files, voice messages and polls", None, 32.0))
                         .inner
                 });
-                Popup::menu(&more.inner).width(180.0).show(|ui| {
+                Popup::menu(&more.inner).width(210.0).show(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if menu_item(ui, "Upload a file", "📄", None) {
                         self.files.pick();
+                    }
+                    if menu_item(ui, "Voice message", "🎤", None) {
+                        match Recorder::start(&env.settings.mic, env.controls) {
+                            Ok(recorder) => self.recorder = Some(recorder),
+                            Err(e) => self.notice(format!("The microphone does not open: {e}")),
+                        }
                     }
                     if menu_item(ui, "Create a poll", "📊", None) {
                         self.asking = Some(Asking::default());
@@ -2066,7 +2217,8 @@ impl Session {
                     .desired_width(width);
                 let area = egui::ScrollArea::vertical().max_height(170.0);
                 let edit = area.max_width(width).show(ui, |ui| ui.add(edit)).inner;
-                let smile = ui.horizontal(|ui| icon(ui, "☺", "Pick an emoji", None, 32.0));
+                let smile =
+                    ui.horizontal(|ui| icon(ui, "☺", "Emoji, GIFs and stickers", None, 32.0));
                 if smile.inner.clicked() {
                     let at = smile.inner.rect.right_top() - vec2(0.0, 12.0);
                     self.open(Float::Emoji(None), at, Align2::RIGHT_BOTTOM);
@@ -2112,7 +2264,7 @@ impl Session {
     fn suggest(&mut self, ui: &mut Ui, place: Place) -> bool {
         let draft = self.drafts.get(&place).map_or("", |d| d);
         // The picture of an emoji, what is shown, and what is written.
-        let mut found: Vec<(Option<usize>, String, String)> = vec![];
+        let mut found: Vec<(Option<egui::Image>, String, String)> = vec![];
         let start = if let Some((start, part)) = text::typing_mention(draft) {
             let part = part.to_lowercase();
             let badges = self.server.badges.iter().map(|b| b.name.as_str());
@@ -2126,11 +2278,20 @@ impl Session {
             found.extend(names.filter(fits).take(8).map(shown));
             start
         } else if let Some((start, part)) = text::typing_emoji(draft) {
-            for i in emoji::search(part).into_iter().take(8) {
+            let wanted = part.to_lowercase();
+            for code in self.codes().into_iter().filter(|c| c.contains(&wanted)) {
+                let picture = self.own_picture(&code);
+                let picture = picture.map(|p| egui::Image::from_texture(&p));
+                let picture = picture.map(|p| p.fit_to_exact_size(vec2(20.0, 20.0)));
+                found.push((picture, code.clone(), format!("{code} ")));
+            }
+            for i in emoji::search(part) {
                 let emoji = &emoji::ALL[i];
                 let name = format!(":{}:", emoji.name());
-                found.push((Some(i), name, format!("{} ", emoji.text)));
+                let picture = emoji::image(ui, i, 20.0);
+                found.push((Some(picture), name, format!("{} ", emoji.text)));
             }
+            found.truncate(8);
             start
         } else {
             return false;
@@ -2145,13 +2306,13 @@ impl Session {
         card(ui, 8).corner_radius(8).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             heading(ui, "Tab takes the first");
-            for (n, (emoji, name, written)) in found.iter().enumerate() {
+            for (n, (emoji, name, written)) in found.into_iter().enumerate() {
                 let mark = match emoji {
-                    Some(i) => egui::Atom::from(emoji::image(ui, *i, 20.0)),
+                    Some(picture) => egui::Atom::from(picture),
                     None => egui::Atom::from(RichText::new("@").color(dim(ui))),
                 };
-                if row(ui, mark, name, n == 0, false, 0).clicked() {
-                    chosen = Some(written.clone());
+                if row(ui, mark, &name, n == 0, false, 0).clicked() {
+                    chosen = Some(written);
                 }
             }
         });
@@ -2231,7 +2392,7 @@ impl Session {
             .show_separator_line(false)
             .show(ui, |ui| {
                 // A centered row needs its width up front.
-                let width = if here { 4.0 * 44.0 + 3.0 * 10.0 } else { 130.0 };
+                let width = if here { 6.0 * 44.0 + 5.0 * 10.0 } else { 130.0 };
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() - width) / 2.0);
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -2266,6 +2427,18 @@ impl Session {
                             self.pick_screen(env)
                         }
                     }
+                    let filming = self.camera.is_some();
+                    let (color, label) = match filming {
+                        true => (Some(live(ui)), "Turn off camera"),
+                        false => (None, "Turn on camera"),
+                    };
+                    if icon(ui, "📷", label, color, 44.0).clicked() {
+                        match filming {
+                            true => self.stop_camera(env.net),
+                            false => self.find_cameras(env, ui.ctx()),
+                        }
+                    }
+                    self.soundboard(ui, env);
                     let widgets = &mut ui.visuals_mut().widgets;
                     for state in [&mut widgets.inactive, &mut widgets.hovered] {
                         state.weak_bg_fill = RED;
@@ -2283,41 +2456,46 @@ impl Session {
     }
 
     fn tiles(&mut self, ui: &mut Ui, env: &Env, room: u32) {
-        let mut shown: Vec<_> = self
-            .people
-            .iter()
-            .filter(|p| p.voice == Some(room))
-            .collect();
+        // Each person, and what to show if there is a picture of it: the camera, the screen, or one after the other.
+        let mut shown: Vec<(&Person, u32)> = vec![];
+        for p in self.people.iter().filter(|p| p.voice == Some(room)) {
+            if p.camera || !p.sharing {
+                shown.push((p, camera_of(p.id)));
+            }
+            if p.sharing {
+                shown.push((p, p.id));
+            }
+        }
         if shown.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("Nobody is here yet").color(dim(ui)))
             });
             return;
         }
-        if let Some(one) = shown.iter().find(|p| Some(p.id) == self.enlarged) {
-            shown = vec![one];
+        if let Some(one) = shown.iter().find(|(_, key)| Some(*key) == self.enlarged) {
+            shown = vec![*one];
         }
         let (mut clicked, mut full) = (None, None);
         let mut wants = vec![];
-        for (rect, p) in grid(ui.available_rect_before_wrap(), shown.len())
+        for (rect, (p, key)) in grid(ui.available_rect_before_wrap(), shown.len())
             .into_iter()
-            .zip(&shown)
+            .zip(shown)
         {
-            let tile = ui.interact(rect, ui.id().with(p.id), Sense::click());
+            let tile = ui.interact(rect, ui.id().with(key), Sense::click());
             let focused = tile.has_focus();
             tile.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &p.name));
-            if tile.double_clicked() && self.screens.contains_key(&p.id) {
-                full = Some(p.id);
+            if tile.double_clicked() && self.screens.contains_key(&key) {
+                full = Some(key);
             } else if tile.clicked() {
-                clicked = Some(p.id);
+                clicked = Some(key);
             }
-            if self.screens.contains_key(&p.id) {
+            if self.screens.contains_key(&key) {
                 tile.clone()
                     .on_hover_text("Click to enlarge, double-click for full screen");
             }
             let speaking = self.speaking(env, p.id);
             ui.painter().rect_filled(rect, 8, ui.visuals().window_fill);
-            if let Some(screen) = self.screens.get(&p.id) {
+            if let Some(screen) = self.screens.get(&key) {
                 let inside = rect.shrink(6.0);
                 let size = screen.size_vec2();
                 let size = size * (inside.width() / size.x).min(inside.height() / size.y);
@@ -2341,7 +2519,8 @@ impl Session {
             } else {
                 ""
             };
-            let name = format!("{}{mark}", p.name);
+            let screen = if key == p.id { "🖥 " } else { "" };
+            let name = format!("{screen}{}{mark}", p.name);
             let text =
                 ui.painter()
                     .layout_no_wrap(name, FontId::proportional(14.0), Color32::WHITE);
@@ -2357,7 +2536,7 @@ impl Session {
                 let place = Align2::RIGHT_BOTTOM
                     .anchor_size(rect.right_bottom() - vec2(12.0, 12.0), vec2(34.0, 34.0));
                 let button = ui
-                    .scope_builder(UiBuilder::new().max_rect(place).id_salt(p.id), |ui| {
+                    .scope_builder(UiBuilder::new().max_rect(place).id_salt(key), |ui| {
                         icon(ui, "🔊", &format!("Volume of {}", p.name), None, 34.0)
                     })
                     .inner;
@@ -2561,6 +2740,8 @@ fn row<'a>(
         (true, _) => RichText::new(name).strong(),
         _ => RichText::new(name).color(dim(ui)),
     };
+    // Otherwise the mark would be cut off, as the first text.
+    let label = label.atom_shrink(true);
     let count = (badge > 0).then(|| {
         let font = FontId::proportional(12.0);
         ui.painter()
@@ -2642,6 +2823,10 @@ fn status_marks(ui: &mut Ui, p: &Person) {
             ui.label(RichText::new(glyph).small().color(alert(ui)))
                 .on_hover_text(hint);
         }
+    }
+    if p.camera {
+        ui.label(RichText::new("📷").small().color(dim(ui)))
+            .on_hover_text("With a camera");
     }
     if p.sharing {
         let live = bold(" LIVE ").size(10.0).color(Color32::WHITE);

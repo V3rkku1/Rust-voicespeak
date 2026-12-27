@@ -1,6 +1,6 @@
 [package]
 name = "voicespeak"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # The updater looks for releases here.
 repository = "https://github.com/v3rkku1/Rust-voicespeak"
@@ -22,8 +22,8 @@ default = ["app", "server"]
 # The app contains the server too, for hosting with one click.
 app = [
     "server", "dep:arboard", "dep:axum-server", "dep:chrono", "dep:cpal", "dep:eframe", "dep:global-hotkey", "dep:igd-next", "dep:image",
-    "dep:iroh", "dep:nnnoiseless", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
-    "dep:tokio-tungstenite", "dep:libc", "dep:wasapi", "dep:xcap", "dep:xcb", "tokio/io-util",
+    "dep:iroh", "dep:nnnoiseless", "dep:ogg", "dep:openh264", "dep:opus", "dep:rcgen", "dep:reqwest", "dep:rfd", "dep:rustls",
+    "dep:symphonia", "dep:tokio-tungstenite", "dep:libc", "dep:wasapi", "dep:xcap", "dep:xcb", "tokio/io-util",
 ]
 server = ["dep:argon2", "dep:axum", "dep:rusqlite", "tokio/rt-multi-thread"]
 
@@ -41,6 +41,7 @@ igd-next = { version = "0.16", optional = true }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"], optional = true }
 iroh = { version = "1.7", default-features = false, features = ["platform-verifier", "portmapper", "tls-aws-lc-rs"], optional = true }
 nnnoiseless = { version = "0.5", default-features = false, optional = true }
+ogg = { version = "0.9", optional = true }
 openh264 = { version = "0.9", optional = true }
 opus = { version = "0.4", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], optional = true }
@@ -51,6 +52,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"],
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Reads the sounds that people add. Voicespeak itself writes only Opus.
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "ogg", "pcm", "vorbis", "wav"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"], optional = true }
 xcap = { version = "0.11", optional = true }

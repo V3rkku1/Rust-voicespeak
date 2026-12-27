@@ -16,9 +16,9 @@ use std::{
 use tokio_tungstenite::tungstenite::Message;
 use voicespeak::{SOUND, VOICE};
 
-const RATE: usize = 48_000;
+pub const RATE: usize = 48_000;
 /// 20 ms, the usual Opus frame.
-const FRAME: usize = RATE / 50;
+pub const FRAME: usize = RATE / 50;
 /// Buffered before playback starts, to ride out uneven arrival. Grows while a connection is unsteady.
 const MIN_LEAD: usize = FRAME * 2;
 const MAX_LEAD: usize = FRAME * 8;
@@ -114,6 +114,14 @@ impl Controls {
     pub fn level(&self) -> f32 {
         self.level.get()
     }
+    /// The same microphone settings, but always on.
+    pub fn for_recording(&self) -> Self {
+        let new = Self::default();
+        new.set_levels(self.gain.get(), 1.0);
+        new.denoise.store(self.denoise.load(Relaxed), Relaxed);
+        new.bitrate.store(self.bitrate.load(Relaxed), Relaxed);
+        new
+    }
     fn on_error(self: Arc<Self>) -> impl FnMut(cpal::Error) {
         move |e| {
             // The stream keeps running after these.
@@ -136,13 +144,20 @@ impl Controls {
     }
 }
 
+/// Sound that is there as a whole.
+pub struct Clip {
+    pub samples: Arc<Vec<f32>>,
+    pub at: usize,
+    pub paused: bool,
+}
+
 /// Decodes everyone's voice and mixes it into one 48 kHz mono signal.
 #[derive(Default)]
 pub struct Mixer {
     speakers: Mutex<HashMap<Source, Speaker>>,
     /// Personal volume of what the user has adjusted.
     volumes: Mutex<HashMap<Source, f32>>,
-    chime: Mutex<VecDeque<f32>>,
+    pub clips: Mutex<Vec<Clip>>,
 }
 
 fn loudness(samples: &[f32]) -> f32 {
@@ -232,6 +247,14 @@ impl Mixer {
         self.volumes.lock().unwrap().insert(id, volume);
     }
 
+    pub fn play(&self, samples: Arc<Vec<f32>>) {
+        self.clips.lock().unwrap().push(Clip {
+            samples,
+            at: 0,
+            paused: false,
+        });
+    }
+
     fn mix(&self, out: &mut [f32]) {
         out.fill(0.0);
         for (id, s) in self.speakers.lock().unwrap().iter_mut() {
@@ -250,15 +273,18 @@ impl Mixer {
             }
             s.least = s.least.min(s.buffer.len());
         }
-        let mut chime = self.chime.lock().unwrap();
-        for (o, sample) in out.iter_mut().zip(std::iter::from_fn(|| chime.pop_front())) {
-            *o += sample;
+        let mut clips = self.clips.lock().unwrap();
+        for clip in clips.iter_mut().filter(|c| !c.paused) {
+            let rest = &clip.samples[clip.at.min(clip.samples.len())..];
+            out.iter_mut().zip(rest).for_each(|(o, s)| *o += s);
+            clip.at += out.len();
         }
+        clips.retain(|c| c.at < c.samples.len());
     }
 }
 
 // shortcut: linear interpolation, use a sinc resampler if devices that are not 48 kHz sound dull.
-struct Resampler {
+pub struct Resampler {
     step: f64,
     pos: f64,
     a: f32,
@@ -266,7 +292,7 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(from: usize, to: usize) -> Self {
+    pub fn new(from: usize, to: usize) -> Self {
         Self {
             step: from as f64 / to as f64,
             pos: 1.0,
@@ -276,7 +302,7 @@ impl Resampler {
     }
 
     /// Next output sample, or `None` when `pull` runs dry; it then continues on the next call.
-    fn next(&mut self, mut pull: impl FnMut() -> Option<f32>) -> Option<f32> {
+    pub fn next(&mut self, mut pull: impl FnMut() -> Option<f32>) -> Option<f32> {
         while self.pos >= 1.0 {
             let sample = pull()?;
             (self.a, self.b) = (self.b, sample);
@@ -358,11 +384,8 @@ pub fn chime(notes: &'static [f32], speakers: Option<String>, volume: f32) {
     let mixer = Mixer::default();
     // Some devices swallow the first moment.
     let pause = std::iter::repeat_n(0.0, NOTE / 2);
-    mixer
-        .chime
-        .lock()
-        .unwrap()
-        .extend(pause.chain(notes.iter().flat_map(note)));
+    let samples = pause.chain(notes.iter().flat_map(note)).collect();
+    mixer.play(Arc::new(samples));
     std::thread::spawn(move || {
         let controls = Controls::default();
         controls.set_levels(1.0, volume);
@@ -430,6 +453,14 @@ fn low_latency(config: &SupportedStreamConfig) -> StreamConfig {
         wanted.buffer_size = BufferSize::Fixed(block);
     }
     wanted
+}
+
+/// Broken devices and files contain anything, and suppressing noise is undefined for what is not a number.
+pub fn clean(sample: f32) -> f32 {
+    match sample.is_finite() {
+        true => sample.clamp(-8.0, 8.0),
+        false => 0.0,
+    }
 }
 
 fn suppress_noise(state: &mut DenoiseState, frame: &mut [f32]) {
@@ -536,7 +567,7 @@ where
             .chunks(channels)
             .map(|c| c.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32);
         while let Some(sample) = resampler.next(|| input.next()) {
-            frame.push(sample);
+            frame.push(clean(sample));
             if frame.len() < FRAME {
                 continue;
             }

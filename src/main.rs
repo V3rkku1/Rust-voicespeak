@@ -4,6 +4,7 @@
 mod account;
 mod audio;
 mod card;
+mod clip;
 mod emoji;
 mod files;
 mod host;
@@ -192,6 +193,7 @@ impl eframe::App for App {
         match self.saved.last {
             Some(i) if self.connections[i].session.is_some() => self.show_session(ui, i),
             Some(i) => self.offline(ui, i),
+            None if self.start.friends => self.friends(ui),
             None => self.home(ui),
         }
         // Backwards, because leaving a server takes it off the list.
@@ -460,10 +462,15 @@ impl App {
                     self.chime(notes);
                 }
             }
-            (Event::ShareFailed(text), Some(s), Some(net)) => {
-                s.stop_share(net);
+            (Event::ShareFailed { camera, text }, Some(s), Some(net)) => {
+                match camera {
+                    true => s.stop_camera(net),
+                    false => s.stop_share(net),
+                }
                 s.notice(text);
             }
+            (Event::Cameras(all), Some(s), Some(net)) => s.cameras_found(net, ctx, all),
+            (Event::Gifs(words, found), Some(s), _) => s.gifs_found(&words, found),
             (Event::Notice(text), Some(s), _) => s.notice(text),
             (Event::Picked(path), Some(s), _) => {
                 s.attach(path);
@@ -497,6 +504,7 @@ impl App {
             let (Some(net), Some(session)) = (&c.net, &mut c.session) else {
                 continue;
             };
+            session.remind(ctx);
             if !session.in_call() {
                 continue;
             }
@@ -544,6 +552,14 @@ impl App {
             Want::Settings => self.open_settings(),
             Want::Everywhere(msg) => self.send_all(&msg),
             Want::Chime(notes) => self.chime(notes),
+            Want::Sound(file) => {
+                let c = &self.connections[i];
+                if let (Some(net), Some(session)) = (&c.net, &c.session) {
+                    let mixer = net.mixer.clone();
+                    let play = move |sound| mixer.play(sound);
+                    session.files.server_sound(&file, play);
+                }
+            }
             Want::Invite => self.inviting = true,
             Want::Quality(quality) => {
                 self.saved.settings.screen = quality;
@@ -664,6 +680,7 @@ impl App {
             .fill(ui.visuals().panel_fill)
             .inner_margin(Margin::symmetric(12, 12));
         let (mut open, mut remove, mut moving, mut add) = (None, None, None, false);
+        let mut friends = false;
         let call = self.call();
         let rail = egui::Panel::left("rail")
             .frame(frame)
@@ -672,6 +689,12 @@ impl App {
             .exact_size(72.0);
         rail.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
+            let sessions = self.connections.iter().filter_map(|c| c.session.as_ref());
+            let requests = sessions.flat_map(Session::friends).filter(|(_, f)| !f);
+            let requests = requests.count() as u32;
+            let here = self.saved.last.is_none() && self.start.friends;
+            let marks = (requests > 0, requests);
+            friends = theme::server(ui, "👥", "Friends", here, None, marks).clicked();
             for (i, server) in self.saved.servers.iter_mut().enumerate() {
                 let here = self.saved.last == Some(i);
                 let session = &mut self.connections[i].session;
@@ -735,8 +758,9 @@ impl App {
             let green = Some(theme::live(ui));
             add = theme::icon(ui, "+", "Join or host a server", green, 48.0).clicked();
         });
-        if add {
+        if add || friends {
             self.start = start::Form::default();
+            self.start.friends = friends;
             self.saved.last = None;
             (self.settings, self.inviting) = (None, false);
         }

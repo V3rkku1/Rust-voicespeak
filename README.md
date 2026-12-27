@@ -9,7 +9,12 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 - Text channels and direct messages with replies, editing, deleting, pinning, search and typing notices. Unread
   channels light up, a red number counts mentions, and a line shows where the new messages start
 - 1906 color emoji, for messages and reactions, with a picker and `:names:`
+- Emoji, stickers and a soundboard of your own for each server, also animated ones, and GIF search
+- Threads under messages, voice messages, and sound files that play in the chat
 - Polls with up to 10 answers, for one hour to one week
+- Events with a time and a voice channel, which tell those who are coming when they begin
+- A friends list across all your servers
+- Bots and webhooks, and an audit log of what people with permissions did
 - Mentions with @, also of roles, @everyone and @here, clickable links, **bold**, *italic*, underlined, ~~struck~~,
   `code`, spoilers, titles, quotes and lists
 - Profiles with a picture, a color, some words about yourself and a status. Online, Idle, Do Not Disturb or Invisible
@@ -19,6 +24,7 @@ Group chat as a native desktop app in Rust. One of you hosts it with a click, th
 - Sounds for messages, mentions and people joining or leaving a call
 - File sharing up to 10 MB, with previews of pictures. Ctrl+V sends a picture from the clipboard
 - Voice channels with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
+- Webcam, next to a shared screen if you like
 - Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
 - Roles with a color and permissions, which the owner makes and gives: for channels, messages, people and the invite
   link. Moderators have all of these permissions. They can also time people out, disconnect, kick and ban them.
@@ -74,6 +80,53 @@ makers. They limit the speed and promise nothing, so a shared screen can be slow
 **Good to know:** a direct link contains your IP address, so send it only to people you trust. Your computer has to be
 on and Voicespeak running for anyone to talk. If your address changes, old links
 keep working through the public key.
+
+## Extras
+
+- **Emoji, stickers and sounds:** the menu under the server's name, **Server settings**, **Emoji and sounds**. A sound is
+  cut to 5 seconds. The note button in a call plays them for everybody.
+- **GIFs:** they come from GIPHY, which wants a key. Make a free one at
+  [developers.giphy.com](https://developers.giphy.com), choose **API**, and paste it on the same page. The app of
+  whoever searches connects to GIPHY, which sees their address and what they search for.
+- **Webcam:** the camera button in a call. It needs FFmpeg, which the app offers to download, see
+  [below](#4k-with-the-graphics-card).
+- **Threads:** right-click a message and choose **Create thread**.
+- **Friends:** click somebody's name and choose **Add friend**. The button at the top left shows the friends of all your
+  servers. You can write to them only on a server that you share, because there is no central place.
+
+### Bots
+
+The owner adds bots in **Server settings**, **Bots**, and gets a token for each. Whoever has the token can write as the
+bot, so keep it secret.
+
+A program that only wants to write something sends one request, as to a webhook of Discord. The page with the token shows
+the whole command:
+
+    curl -H "Content-Type: application/json" -d '{"content": "Hello"}' https://chat.example.com/hook/1/TOKEN
+
+A server that runs inside the app has a certificate that nobody signed. Run such a program on the computer that hosts,
+with `https://127.0.0.1:47800` and `curl -k`.
+
+A bot that answers connects to `/ws` as the app does. It sends `ClientMsg` and gets `ServerMsg` as JSON, both described
+in [src/lib.rs](src/lib.rs). This one needs Node.js 22 or newer, and a server
+[that runs on its own](#on-a-home-network) on the same computer:
+
+```js
+const token = process.env.TOKEN;
+const socket = new WebSocket("ws://127.0.0.1:3000/ws");
+const send = (message) => socket.send(JSON.stringify(message));
+let me;
+socket.onopen = () => send({ Resume: { token } });
+socket.onmessage = ({ data }) => {
+  if (typeof data !== "string") return; // Voices and pictures.
+  const { Welcome, Chat } = JSON.parse(data);
+  if (Welcome) me = Welcome.id;
+  if (Chat && Chat.author !== me && Chat.text === "!roll") {
+    const text = `You rolled ${1 + Math.floor(Math.random() * 6)}`;
+    send({ Chat: { place: Chat.place, text, reply: Chat.id, file: null } });
+  }
+};
+```
 
 ## Build it
 
@@ -203,8 +256,8 @@ or VideoToolbox, whichever works first, and goes back to the processor if none d
 
 ## Releases and updates
 
-1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.6.0 is ready.
-2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.6.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.6.0&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A%5BVoicespeak%20for%20Windows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Fdownload%2Fv0.6.0%2Fvoicespeak-windows-x86_64.exe%29%0A%0AThe%20file%20appears%20about%2015%20minutes%20after%20this%20release%20is%20published.%20On%20Linux%20and%20macOS%2C%20build%20it%20from%20the%20source%20as%20the%20README%20describes.%0A%0A%23%23%20First%20start%0A%0AWindows%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20The%20first%20start%20makes%20your%20account.%20After%20that%2C%20a%20friend%27s%20invite%20link%20is%20all%20you%20need%0A-%20Connected%20to%20all%20your%20servers%20at%20once%2C%20with%20their%20unread%20messages%20and%20mentions%0A-%20Private%20channels%2C%20polls%2C%20roles%2C%20reactions%2C%20categories%2C%20slow%20mode%20and%20time-outs%0A-%20Mute%20servers%20and%20channels%2C%20block%20people%2C%20leave%20servers%2C%20kick%20people%2C%20hand%20over%20a%20server%0A-%20Sharing%20a%20screen%20shares%20its%20sound%20too%20%28Windows%2010%20version%202004%20or%20newer%29%0A-%20A%20volume%20button%20for%20each%20friend%20in%20the%20call%2C%20and%20separately%20for%20the%20screen%20they%20share%0A%0AEverybody%20needs%20this%20version%2C%20and%20the%20server%20too.%0A)**. For a later version change the tag, the title and the list of news. With `&prerelease=1` at the end it becomes a pre-release, which installed apps and servers do not update to.
+1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.7.0 is ready.
+2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.7.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.7.0&body=Voice%2C%20chat%2C%20webcam%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A%5BVoicespeak%20for%20Windows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Fdownload%2Fv0.7.0%2Fvoicespeak-windows-x86_64.exe%29%0A%0AThe%20file%20appears%20about%2015%20minutes%20after%20this%20release%20is%20published.%20On%20Linux%20and%20macOS%2C%20build%20it%20from%20the%20source%20as%20the%20README%20describes.%0A%0A%23%23%20First%20start%0A%0AWindows%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20Webcam%20in%20calls%2C%20next%20to%20a%20shared%20screen%0A-%20Threads%20under%20messages%0A-%20Voice%20messages%2C%20and%20sound%20files%20that%20play%20in%20the%20chat%0A-%20Emoji%2C%20stickers%20and%20a%20soundboard%20of%20your%20own%20for%20each%20server%0A-%20GIF%20search%2C%20with%20a%20free%20key%20from%20GIPHY%0A-%20Events%20that%20tell%20you%20when%20they%20begin%0A-%20Friends%20list%20across%20all%20your%20servers%0A-%20Bots%20and%20webhooks%0A-%20Audit%20log%0A-%20The%20first%20start%20makes%20your%20account.%20After%20that%2C%20a%20friend%27s%20invite%20link%20is%20all%20you%20need%0A-%20Connected%20to%20all%20your%20servers%20at%20once%2C%20with%20their%20unread%20messages%20and%20mentions%0A-%20Private%20channels%2C%20polls%2C%20roles%2C%20reactions%2C%20categories%2C%20slow%20mode%20and%20time-outs%0A-%20Mute%20servers%20and%20channels%2C%20block%20people%2C%20leave%20servers%2C%20kick%20people%2C%20hand%20over%20a%20server%0A-%20Sharing%20a%20screen%20shares%20its%20sound%20too%20%28Windows%2010%20version%202004%20or%20newer%29%0A%0AEverybody%20needs%20this%20version%2C%20and%20the%20server%20too.%20An%20older%20version%20cannot%20open%20the%20server%27s%20database%20after%20this%20one%20has%20started%2C%20so%20keep%20a%20copy%20if%20you%20may%20want%20to%20go%20back.%0A)**. For a later version change the tag, the title and the list of news. With `&prerelease=1` at the end it becomes a pre-release, which installed apps and servers do not update to.
 3. Press **Publish release**. That builds the app for Windows and adds `voicespeak-windows-x86_64.exe` after about 15
    minutes. For other systems, build it from the source. Those apps do not update themselves.
 
@@ -227,8 +280,8 @@ More info, then Run anyway.
   second in 1080p and 20 in 4K. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
 - A lost account or password can only be reset on a server that runs on its own.
-- There are no threads, webcam pictures, GIF search, stickers, emoji of your own, soundboard, voice messages, events,
-  bots or friends list.
+- Bots have no commands with / or buttons. They read what people write.
+- Emoji and stickers of a server work only on that server. Moving ones have up to 512 KB.
 - Blocking hides somebody's messages for you. It does not silence them in a call: turn down their volume there.
 - An account is connected from one device at a time. Connecting from another ends the first connection.
 - On Wayland, push-to-talk may work only while the app's window is focused.

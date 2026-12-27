@@ -4,7 +4,9 @@ use crate::{
     emoji,
     theme::{accent, bold, card, dim, link_color},
 };
-use eframe::egui::{Color32, Frame, Hyperlink, Label, Margin, RichText, Sense, Ui, vec2};
+use eframe::egui::{
+    Color32, Frame, Hyperlink, Image, Label, Margin, RichText, Sense, TextureHandle, Ui, vec2,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Style {
@@ -21,6 +23,16 @@ pub enum Style {
     Link,
     Mention,
     Emoji,
+    /// One of the server, with its colons.
+    Own,
+}
+
+/// What a message can contain besides text.
+pub struct Known<'a> {
+    /// Of people and roles, and `:name:` for each emoji of the server.
+    pub names: Vec<&'a str>,
+    /// Finds the picture of `:name:`.
+    pub picture: &'a dyn Fn(&str) -> Option<TextureHandle>,
 }
 
 /// What a line starts with decides how all of it looks.
@@ -118,7 +130,7 @@ fn link(text: &str) -> Option<&str> {
     (link.len() > scheme.len()).then_some(link)
 }
 
-/// Cuts a message into pieces without their marks. `names` are the people who can be mentioned.
+/// Cuts a message into pieces without their marks. `names` are as in `Known`.
 pub fn parse<'a>(text: &'a str, names: &[&str]) -> Vec<(Style, &'a str)> {
     let mut pieces = vec![];
     let (mut plain, mut at) = (0, 0);
@@ -146,6 +158,10 @@ pub fn parse<'a>(text: &'a str, names: &[&str]) -> Vec<(Style, &'a str)> {
                 .filter(|t| !rest[t.len() + 2..].starts_with(char::is_alphanumeric))
                 .map(|t| (Style::Italic, t, t.len() + 2)),
             '~' => between(rest, "~~").map(|t| (Style::Strike, t, t.len() + 4)),
+            ':' => names
+                .iter()
+                .find(|n| n.len() > 2 && n.starts_with(':') && rest.starts_with(**n))
+                .map(|n| (Style::Own, &rest[..n.len()], n.len())),
             '|' => between(rest, "||").map(|t| (Style::Spoiler, t, t.len() + 4)),
             'h' if starts_word => link(rest).map(|t| (Style::Link, t, t.len())),
             '@' if starts_word => names
@@ -201,32 +217,36 @@ pub fn typing_emoji(draft: &str) -> Option<(usize, &str)> {
     (starts_word && part.len() >= 2 && part.chars().all(named)).then_some((before.len(), part))
 }
 
-pub fn show(ui: &mut Ui, text: &str, names: &[&str]) {
+pub fn show(ui: &mut Ui, text: &str, known: &Known) {
+    let names = &known.names[..];
     let pieces = parse(text, names);
     let only_emoji = |(style, piece): &(Style, &str)| match style {
-        Style::Emoji => true,
+        Style::Emoji | Style::Own => true,
         _ => piece.trim().is_empty(),
     };
+    let inline = |ui: &mut Ui, pieces: &[_], look: &dyn Fn(RichText) -> RichText, size| {
+        inline(ui, pieces, look, size, known.picture);
+    };
     if !pieces.is_empty() && pieces.len() < 30 && pieces.iter().all(only_emoji) {
-        return inline(ui, &pieces, |label| label, 44.0);
+        return inline(ui, &pieces, &|label| label, 44.0);
     }
     for (line, text) in lines(text) {
         let pieces = parse(text, names);
         let faint = dim(ui);
         match line {
-            Line::Text => inline(ui, &pieces, |label| label, 20.0),
+            Line::Text => inline(ui, &pieces, &|label| label, 20.0),
             Line::Title(level) => {
                 let size = [24.0, 20.0, 17.0][level - 1];
                 let title = |label: RichText| bold(label.text()).size(size);
-                inline(ui, &pieces, title, size * 1.2);
+                inline(ui, &pieces, &title, size * 1.2);
             }
-            Line::Small => inline(ui, &pieces, |label| label.small().color(faint), 15.0),
+            Line::Small => inline(ui, &pieces, &|label| label.small().color(faint), 15.0),
             Line::Quote => {
                 let frame = Frame::new().inner_margin(Margin {
                     left: 14,
                     ..Margin::ZERO
                 });
-                let quote = frame.show(ui, |ui| inline(ui, &pieces, |label| label, 20.0));
+                let quote = frame.show(ui, |ui| inline(ui, &pieces, &|label| label, 20.0));
                 // A little higher than the line, so that it touches the one of the next.
                 let bar = quote.response.rect.expand2(vec2(0.0, 1.0));
                 let bar = bar.with_max_x(bar.left() + 4.0);
@@ -236,7 +256,7 @@ pub fn show(ui: &mut Ui, text: &str, names: &[&str]) {
             Line::Item => {
                 ui.horizontal_top(|ui| {
                     ui.label("  •");
-                    ui.vertical(|ui| inline(ui, &pieces, |label| label, 20.0));
+                    ui.vertical(|ui| inline(ui, &pieces, &|label| label, 20.0));
                 });
             }
             Line::Code => {
@@ -257,6 +277,7 @@ fn inline(
     pieces: &[(Style, &str)],
     look: impl Fn(RichText) -> RichText,
     emoji_size: f32,
+    picture: &dyn Fn(&str) -> Option<TextureHandle>,
 ) {
     if let [(Style::Plain, text)] = pieces {
         ui.add(Label::new(look(RichText::new(*text))).wrap());
@@ -279,6 +300,20 @@ fn inline(
                     }
                     continue;
                 }
+                Style::Own => match picture(piece) {
+                    Some(picture) => {
+                        let size = vec2(emoji_size, emoji_size);
+                        ui.add(
+                            Image::new(&picture)
+                                .fit_to_exact_size(size)
+                                .alt_text(*piece),
+                        )
+                        .on_hover_text(*piece);
+                        continue;
+                    }
+                    // Still loading, or gone.
+                    None => label,
+                },
                 Style::Spoiler => {
                     spoiler(ui, i, label);
                     continue;
@@ -400,6 +435,8 @@ mod tests {
                 (Plain, " snake_case_name _f_g ~ |"),
             ],
         );
+        let own = parse(":cat: :dog: :cat", &["Ann", ":cat:"]);
+        assert_eq!(own, [(Own, ":cat:"), (Plain, " :dog: :cat")]);
         is("hi 🔥`🔥`", &[(Plain, "hi "), (Emoji, "🔥"), (Code, "🔥")]);
         assert!(mentions("wake up @everyone", &["ann"]));
         assert!(mentions("@helper please", &["ann", "Helper"]));

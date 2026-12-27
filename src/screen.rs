@@ -1,6 +1,6 @@
 use crate::{
     audio, card,
-    net::{Event, Frames, Out},
+    net::{Event, Frames, Out, camera_of},
     sound,
 };
 use eframe::egui::{ColorImage, Context};
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::Message;
-use voicespeak::{MAX_MESSAGE, VIDEO, VIDEO_KEY};
+use voicespeak::{CAMERA, CAMERA_KEY, MAX_MESSAGE, VIDEO, VIDEO_KEY};
 use xcap::{FrameReceiver, Monitor, VideoRecorder};
 
 pub const HEIGHTS: [u32; 8] = [144, 240, 360, 480, 720, 1080, 1440, 2160];
@@ -67,9 +67,19 @@ impl Quality {
     }
 }
 
+/// What is shared.
+#[derive(Clone, PartialEq)]
+pub enum What {
+    /// The id of a monitor.
+    Screen(u32),
+    /// What FFmpeg calls it.
+    Camera(String),
+}
+
 /// What was sent so far, for showing the real speed.
 #[derive(Default)]
 struct Sent {
+    camera: bool,
     frames: AtomicU32,
     bytes: AtomicUsize,
     height: AtomicU32,
@@ -79,7 +89,12 @@ struct Sent {
 
 impl Sent {
     fn send(&self, video: &Out, height: usize, key: bool, picture: &[u8]) {
-        let kind = if key { VIDEO_KEY } else { VIDEO };
+        let kind = match (self.camera, key) {
+            (false, false) => VIDEO,
+            (false, true) => VIDEO_KEY,
+            (true, false) => CAMERA,
+            (true, true) => CAMERA_KEY,
+        };
         let data = [&[kind], picture].concat();
         self.frames.fetch_add(1, Relaxed);
         self.bytes.fetch_add(data.len(), Relaxed);
@@ -88,9 +103,9 @@ impl Sent {
     }
 }
 
-/// Sends one monitor until dropped.
+/// Sends one monitor or camera until dropped.
 pub struct Share {
-    pub monitor: u32,
+    pub what: What,
     stop: Arc<AtomicBool>,
     sent: Arc<Sent>,
     since: Instant,
@@ -104,15 +119,22 @@ impl Drop for Share {
 }
 
 impl Share {
+    /// `show` lets this user see their own camera.
     pub fn start(
-        monitor: u32,
+        what: What,
         quality: Quality,
         [out, video]: [Out; 2],
         events: mpsc::Sender<Event>,
         ctx: Context,
+        (me, show): (u32, Frames),
     ) -> Self {
-        let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Sent::default()));
-        if quality.sound && sound::SUPPORTED {
+        let camera = matches!(what, What::Camera(_));
+        let sent = Sent {
+            camera,
+            ..Default::default()
+        };
+        let (stop, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(sent));
+        if quality.sound && sound::SUPPORTED && !camera {
             let (stopped, events, ctx) = (stop.clone(), events.clone(), ctx.clone());
             thread::spawn(move || {
                 if let Err(e) = audio::share_sound(out, &stopped) {
@@ -122,17 +144,30 @@ impl Share {
                 }
             });
         }
-        let (stopped, counters) = (stop.clone(), sent.clone());
+        let (stopped, counters, source) = (stop.clone(), sent.clone(), what.clone());
         thread::spawn(move || {
-            if let Err(e) = capture(monitor, quality, video, &counters, &stopped)
+            let mirror = |image: &RgbaImage| {
+                if camera {
+                    let image = image::imageops::flip_horizontal(image);
+                    let size = [image.width() as usize, image.height() as usize];
+                    let image = ColorImage::from_rgba_unmultiplied(size, &image);
+                    show.lock().unwrap().insert(camera_of(me), image);
+                    ctx.request_repaint();
+                }
+            };
+            if let Err(e) = capture(&source, quality, video, &counters, &stopped, mirror)
                 && !stopped.load(Relaxed)
             {
-                let _ = events.send(Event::ShareFailed(format!("Screen share failed: {e}")));
+                let text = match camera {
+                    true => format!("The camera failed: {e}"),
+                    false => format!("Screen share failed: {e}"),
+                };
+                let _ = events.send(Event::ShareFailed { camera, text });
                 ctx.request_repaint();
             }
         });
         Self {
-            monitor,
+            what,
             stop,
             sent,
             since: Instant::now(),
@@ -162,6 +197,7 @@ impl Share {
 /// Where frames come from.
 enum Source {
     Stream(VideoRecorder, FrameReceiver),
+    Camera(card::Camera),
     #[cfg(target_os = "linux")]
     Poll(Monitor),
     #[cfg(target_os = "linux")]
@@ -190,6 +226,7 @@ impl Source {
             Self::Shared(grabber) => return grabber.grab().map(Some),
             #[cfg(target_os = "linux")]
             Self::Poll(monitor) => return Ok(Some(monitor.capture_image()?)),
+            Self::Camera(camera) => return camera.next(),
             Self::Stream(recorder, frames) => (recorder, frames),
         };
         let mut frame = match frames.recv_timeout(Duration::from_millis(200)) {
@@ -290,18 +327,24 @@ fn reopen(id: u32, name: &str, stop: &AtomicBool) -> Result<Option<Source>, Box<
 
 /// Captures and shrinks on this thread, and encodes on another, so that both can take a whole frame's time.
 fn capture(
-    id: u32,
+    what: &What,
     quality: Quality,
     video: Out,
     sent: &Arc<Sent>,
     stop: &AtomicBool,
+    show: impl Fn(&RgbaImage),
 ) -> Result<(), Box<dyn Error>> {
-    let monitor = Monitor::all()?
-        .into_iter()
-        .find(|m| m.id().is_ok_and(|i| i == id))
-        .ok_or("screen is gone")?;
-    let name = monitor.name().unwrap_or_default();
-    let mut source = Source::open(monitor)?;
+    let (mut source, name) = match what {
+        What::Screen(id) => {
+            let monitor = Monitor::all()?
+                .into_iter()
+                .find(|m| m.id().is_ok_and(|i| i == *id))
+                .ok_or("screen is gone")?;
+            let name = monitor.name().unwrap_or_default();
+            (Source::open(monitor)?, name)
+        }
+        What::Camera(camera) => (Source::Camera(card::Camera::open(camera)?), String::new()),
+    };
     let (tx, rx) = mpsc::sync_channel(1);
     let counters = sent.clone();
     let encoding =
@@ -316,20 +359,27 @@ fn capture(
         let image = match source.next() {
             Ok(Some(image)) => image,
             Ok(None) => continue,
-            Err(_) => match reopen(id, &name, stop)? {
-                Some(again) => {
-                    source = again;
-                    continue;
+            Err(e) => {
+                let What::Screen(id) = what else {
+                    return Err(e);
+                };
+                match reopen(*id, &name, stop)? {
+                    Some(again) => {
+                        source = again;
+                        continue;
+                    }
+                    None => break,
                 }
-                None => break,
-            },
+            }
         };
         // A still screen costs almost nothing this way.
         if image == *last {
             continue;
         }
         let image = Arc::new(image);
-        if tx.send(scaled(&image, quality.height)).is_err() {
+        let small = scaled(&image, quality.height);
+        show(&small);
+        if tx.send(small).is_err() {
             break;
         }
         last = image;
@@ -341,9 +391,16 @@ fn capture(
     Ok(encoding.join().map_err(|_| "the encoder crashed")??)
 }
 
-fn encoder(quality: &Quality, (width, height): (usize, usize)) -> Result<Encoder, openh264::Error> {
+fn encoder(
+    quality: &Quality,
+    (width, height): (usize, usize),
+    camera: bool,
+) -> Result<Encoder, openh264::Error> {
     let config = EncoderConfig::new()
-        .usage_type(UsageType::ScreenContentRealTime)
+        .usage_type(match camera {
+            true => UsageType::CameraVideoRealTime,
+            false => UsageType::ScreenContentRealTime,
+        })
         .complexity(Complexity::Low)
         // Unsupported for screen content.
         .adaptive_quantization(false)
@@ -383,7 +440,7 @@ fn codec(
     sent.card.store(found.is_some(), Relaxed);
     Ok(match found {
         Some(found) => Codec::Card(found),
-        None => Codec::Processor(Box::new(encoder(quality, size)?)),
+        None => Codec::Processor(Box::new(encoder(quality, size, sent.camera)?)),
     })
 }
 
@@ -589,7 +646,8 @@ mod tests {
                 card: false,
                 ..Default::default()
             };
-            capture(id, quality, out, &counters, &stopped).map_err(|e| e.to_string())
+            capture(&What::Screen(id), quality, out, &counters, &stopped, |_| {})
+                .map_err(|e| e.to_string())
         });
         thread::sleep(Duration::from_secs(3));
         let before = sent.height.load(Relaxed);

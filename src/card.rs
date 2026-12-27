@@ -1,18 +1,20 @@
-//! Encodes and decodes screens on the graphics card, by running FFmpeg.
+//! Encodes and decodes screens on the graphics card, and reads cameras, by running FFmpeg.
 // Skipped: talking to each vendor's encoder directly. FFmpeg covers NVIDIA, AMD, Intel and Apple with one set of pipes.
 use crate::host::{fetch, no_window};
 use eframe::egui::{Color32, ColorImage};
+use image::RgbaImage;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::{
     error::Error,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc::{Receiver, RecvTimeoutError, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -573,6 +575,166 @@ fn to_rgb(yuv: &[u8], [width, height]: [usize; 2]) -> ColorImage {
     ColorImage::new([width, height], pixels)
 }
 
+/// How FFmpeg reads cameras here.
+const CAMERAS: &str = if cfg!(windows) {
+    "dshow"
+} else if cfg!(target_os = "macos") {
+    "avfoundation"
+} else {
+    "v4l2"
+};
+
+/// The connected cameras: what FFmpeg calls them, and what people do. This takes a moment.
+// Skipped: a library for cameras. FFmpeg knows them on every system, and is here for the graphics card anyway.
+pub fn cameras() -> Result<Vec<(String, String)>, &'static str> {
+    let State::Ready(program, _) = state() else {
+        return Err(
+            "The camera needs FFmpeg. Get it with one click in the settings, under Screen share",
+        );
+    };
+    let mut list = Command::new(program);
+    list.args(["-hide_banner", "-list_devices", "true", "-f", CAMERAS, "-i"]);
+    list.arg(if cfg!(windows) { "dummy" } else { "" });
+    no_window(&mut list);
+    let found = match CAMERAS {
+        "v4l2" => linux_cameras(),
+        // It answers with the errors, and always fails.
+        _ => list
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| listed(&String::from_utf8_lossy(&o.stderr)))
+            .unwrap_or_default(),
+    };
+    match found.is_empty() {
+        true => Err("No camera was found"),
+        false => Ok(found),
+    }
+}
+
+fn linux_cameras() -> Vec<(String, String)> {
+    let devices = fs::read_dir("/dev").into_iter().flatten().flatten();
+    let names = devices.filter_map(|d| d.file_name().into_string().ok());
+    let mut names: Vec<_> = names.filter(|n| n.starts_with("video")).collect();
+    names.sort();
+    let about = |device: &str, what: &str| {
+        fs::read_to_string(format!("/sys/class/video4linux/{device}/{what}"))
+            .map(|text| text.trim().to_string())
+    };
+    names
+        .into_iter()
+        // The others of a camera tell only about its pictures.
+        .filter(|n| about(n, "index").is_ok_and(|i| i == "0") || about(n, "index").is_err())
+        .map(|n| (format!("/dev/{n}"), about(&n, "name").unwrap_or(n)))
+        .collect()
+}
+
+/// Finds the cameras in what FFmpeg lists on Windows and on macOS.
+fn listed(log: &str) -> Vec<(String, String)> {
+    let windows = |line: &str| {
+        let name = line.rsplit_once("\" (video)")?.0.split_once('"')?.1;
+        Some((format!("video={name}"), name.to_string()))
+    };
+    let mac = |line: &str| {
+        let (index, name) = line.split_once("] [")?.1.split_once("] ")?;
+        index.parse::<u32>().ok()?;
+        Some((format!("{index}:none"), name.to_string()))
+    };
+    log.lines()
+        // Microphones follow on macOS, and screens are among the cameras.
+        .take_while(|l| !l.contains("AVFoundation audio devices"))
+        .filter(|l| !l.contains("Capture screen"))
+        .filter_map(|l| windows(l).or_else(|| mac(l)))
+        .collect()
+}
+
+/// A running camera.
+pub struct Camera {
+    process: Child,
+    frames: Receiver<RgbaImage>,
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        stop(&mut self.process);
+    }
+}
+
+impl Camera {
+    /// `camera` is the first part of what `cameras` returned.
+    pub fn open(camera: &str) -> Result<Self, Box<dyn Error>> {
+        let State::Ready(program, _) = state() else {
+            return Err("FFmpeg is gone".into());
+        };
+        let size = ["-video_size", "1280x720", "-framerate", "30"];
+        // Those that cannot do it start with what they like best.
+        for wanted in [&size[..], &[]] {
+            let mut input = vec!["-f", CAMERAS];
+            input.extend(wanted);
+            input.extend(["-i", camera]);
+            if let Ok(camera) = Self::with(&program, &input) {
+                return Ok(camera);
+            }
+        }
+        Err("The camera does not start. Another program may use it".into())
+    }
+
+    fn with(program: &Path, input: &[&str]) -> Result<Self, Box<dyn Error>> {
+        let mut command = command(program, input);
+        // This format tells the size of every picture.
+        command.args(["-f", "image2pipe", "-c:v", "ppm", "pipe:1"]);
+        let mut process = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = process.stdout.take().ok_or("no output")?;
+        let (tx, frames) = sync_channel(2);
+        thread::spawn(move || {
+            let mut output = BufReader::with_capacity(1 << 20, output);
+            // Without a place for them pictures are left out, or they would arrive later and later.
+            while let Ok(image) = read_ppm(&mut output) {
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(image) {
+                    break;
+                }
+            }
+        });
+        let camera = Self { process, frames };
+        // Some take seconds to wake up.
+        camera.frames.recv_timeout(Duration::from_secs(8))?;
+        Ok(camera)
+    }
+
+    /// The newest picture, or `None` if there was no new one for a while.
+    pub fn next(&self) -> Result<Option<RgbaImage>, Box<dyn Error>> {
+        match self.frames.recv_timeout(Duration::from_millis(200)) {
+            Ok(frame) => Ok(Some(self.frames.try_iter().last().unwrap_or(frame))),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err("the camera is gone".into()),
+        }
+    }
+}
+
+/// Reads one picture: the size as text, then the bytes of red, green and blue.
+fn read_ppm(input: &mut impl BufRead) -> io::Result<RgbaImage> {
+    let bad = || io::Error::from(io::ErrorKind::InvalidData);
+    let mut line = || {
+        let mut line = String::new();
+        input.read_line(&mut line).map(|_| line)
+    };
+    if line()?.trim() != "P6" {
+        return Err(bad());
+    }
+    let size = line()?;
+    let (width, height) = size.trim().split_once(' ').ok_or_else(bad)?;
+    let parse = |n: &str| n.parse::<u32>().ok().filter(|n| (2..=8192).contains(n));
+    let (width, height) = parse(width).zip(parse(height)).ok_or_else(bad)?;
+    line()?;
+    let mut rgb = vec![0; (width * height * 3) as usize];
+    input.read_exact(&mut rgb)?;
+    let rgba = rgb.as_chunks::<3>().0.iter();
+    let rgba = rgba.flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+    RgbaImage::from_raw(width, height, rgba).ok_or_else(bad)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +763,39 @@ mod tests {
         // The second length promises more than there is.
         let broken = [&[0; 13][..], &tag(&[0x17, 1, 0, 0, 0, 0, 0, 0, 9, 1])].concat();
         assert!(read_flv(&mut &broken[..], |_, _| panic!()).is_err());
+    }
+
+    #[test]
+    fn cameras_are_found_in_the_list() {
+        let windows = "[dshow @ 0001] \"Ann's \"HD\" Camera\" (video)
+[dshow @ 0001]   Alternative name \"@device_pnp_x\"
+[dshow @ 0001] \"Microphone (Realtek)\" (audio)
+dummy: Immediate exit requested";
+        let name = "Ann's \"HD\" Camera".to_string();
+        assert_eq!(listed(windows), [(format!("video={name}"), name)]);
+        let mac = "[AVFoundation indev @ 0x7] AVFoundation video devices:
+[AVFoundation indev @ 0x7] [0] FaceTime HD Camera
+[AVFoundation indev @ 0x7] [1] Capture screen 0
+[AVFoundation indev @ 0x7] AVFoundation audio devices:
+[AVFoundation indev @ 0x7] [0] MacBook Microphone";
+        assert_eq!(
+            listed(mac),
+            [("0:none".into(), "FaceTime HD Camera".into())]
+        );
+    }
+
+    #[test]
+    fn a_camera_sends_pictures() {
+        let ffmpeg = Path::new("ffmpeg");
+        let input = "color=red:s=320x240:r=30";
+        let Ok(camera) = Camera::with(ffmpeg, &["-re", "-f", "lavfi", "-i", input]) else {
+            return eprintln!("skipped: no FFmpeg");
+        };
+        let image = camera.next().unwrap().unwrap();
+        assert_eq!(image.dimensions(), (320, 240));
+        let [r, g, b, a] = image.get_pixel(160, 120).0;
+        assert!(r > 240 && g < 15 && b < 15 && a == 255, "{r} {g} {b}");
+        assert!(Camera::with(ffmpeg, &["-i", "no such file"]).is_err());
     }
 
     #[test]

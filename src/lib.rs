@@ -11,12 +11,17 @@ pub const VIDEO: u8 = 1;
 pub const VIDEO_KEY: u8 = 2;
 /// What plays on the computer whose screen is shared.
 pub const SOUND: u8 = 3;
+/// Like `VIDEO` and `VIDEO_KEY`, from a camera.
+pub const CAMERA: u8 = 4;
+pub const CAMERA_KEY: u8 = 5;
 
 pub const MAX_TEXT: usize = 2000;
 pub const MAX_NAME: usize = 32;
 pub const MAX_STATUS: usize = 60;
 pub const MAX_BIO: usize = 190;
 pub const MAX_TOPIC: usize = 200;
+/// Characters in the name of an event.
+pub const MAX_TITLE: usize = 100;
 /// Seconds that slow mode can keep somebody waiting.
 pub const MAX_SLOW: u32 = 6 * 3600;
 /// People that a full voice channel can be limited to.
@@ -42,7 +47,8 @@ pub const MANAGE_ROOMS: u32 = 1;
 pub const MANAGE_MESSAGES: u32 = 2;
 pub const MODERATE_PEOPLE: u32 = 4;
 pub const MANAGE_INVITE: u32 = 8;
-pub const PERMISSIONS: [(u32, &str, &str); 4] = [
+pub const MANAGE_EXTRAS: u32 = 16;
+pub const PERMISSIONS: [(u32, &str, &str); 5] = [
     (
         MANAGE_ROOMS,
         "Manage Channels",
@@ -63,7 +69,58 @@ pub const PERMISSIONS: [(u32, &str, &str); 4] = [
         "Manage Invite",
         "Replace the invite link, so that the old one stops working",
     ),
+    (
+        MANAGE_EXTRAS,
+        "Manage Expressions",
+        "Add and remove emoji, stickers and sounds of the server",
+    ),
 ];
+
+/// What a server has of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// Written as `:name:`, also in reactions.
+    Emoji,
+    /// A message that is only its `:name:`.
+    Sticker,
+    /// Played for everybody in a voice channel. Ogg Opus.
+    Sound,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Extra {
+    pub id: u32,
+    pub kind: Kind,
+    /// Lowercase letters, digits and underscores. No two have the same.
+    pub name: String,
+    /// File id.
+    pub file: String,
+}
+
+/// Something planned.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Event {
+    pub id: u32,
+    pub author: u32,
+    pub title: String,
+    pub text: String,
+    /// Milliseconds since the Unix epoch.
+    pub start: u64,
+    /// The voice room where it happens.
+    pub room: Option<u32>,
+    /// Who wants to come.
+    pub going: Vec<u32>,
+}
+
+/// Something that somebody with permissions did.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Deed {
+    pub time: u64,
+    pub who: u32,
+    /// Goes on after the name, like "banned Bob".
+    pub what: String,
+}
 
 /// The position in `REACTIONS`, with or without the mark that asks for the colored version.
 pub fn known_reaction(emoji: &str) -> Option<usize> {
@@ -226,6 +283,11 @@ pub enum ClientMsg {
         id: u32,
         name: String,
     },
+    /// Starts a room of its own under this message.
+    CreateThread {
+        message: u64,
+        name: String,
+    },
     DeleteRoom {
         id: u32,
     },
@@ -272,6 +334,49 @@ pub enum ClientMsg {
         muted: bool,
         deaf: bool,
     },
+    Camera {
+        on: bool,
+    },
+    /// `file` is the id that uploading it returned.
+    AddExtra {
+        kind: Kind,
+        name: String,
+        file: String,
+    },
+    DeleteExtra {
+        id: u32,
+    },
+    /// Plays this sound for everybody in the same voice room.
+    PlaySound {
+        id: u32,
+    },
+    /// Lets the apps search GIPHY, or no more if it is empty.
+    SetGifKey {
+        key: String,
+    },
+    /// Creates an event if its id is 0, and otherwise changes it.
+    SaveEvent(Event),
+    DeleteEvent {
+        id: u32,
+    },
+    Going {
+        id: u32,
+        on: bool,
+    },
+    /// Asks somebody to be friends, or accepts that. `on: false` declines or ends it.
+    Friend {
+        id: u32,
+        on: bool,
+    },
+    AddBot {
+        name: String,
+    },
+    /// Replaces the token of a bot.
+    ResetBot {
+        id: u32,
+    },
+    /// Asks for the audit log.
+    Log,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -313,6 +418,24 @@ pub enum ServerMsg {
     },
     /// Something was refused, or worked, and the user should know.
     Notice(String),
+    /// Somebody in the same voice room plays this sound.
+    Sound {
+        id: u32,
+        by: u32,
+    },
+    Events(Vec<Event>),
+    /// Two people are friends when each is in the list of the other.
+    Friends {
+        asked: Vec<u32>,
+        asked_by: Vec<u32>,
+    },
+    /// How a bot logs in, with `ClientMsg::Resume`. It is not shown again.
+    BotToken {
+        id: u32,
+        token: String,
+    },
+    /// Newest first.
+    Log(Vec<Deed>),
     /// The connection ends after this.
     Error(String),
 }
@@ -328,6 +451,11 @@ pub struct Server {
     /// File id of the server's picture.
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
+    pub extras: Vec<Extra>,
+    /// For searching GIPHY, or empty.
+    #[serde(default)]
+    pub gif_key: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -345,6 +473,10 @@ pub struct Room {
     pub limit: u32,
     /// Ids of the badges that let people see it. Empty is for everyone, and moderators see every room.
     pub roles: Vec<u32>,
+    /// The room that this one is a thread in. Its `roles` count here too.
+    pub parent: Option<u32>,
+    /// The message that the thread is about.
+    pub starter: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -413,8 +545,13 @@ pub struct Person {
     pub gone: bool,
     pub voice: Option<u32>,
     pub sharing: bool,
+    #[serde(default)]
+    pub camera: bool,
     pub muted: bool,
     pub deaf: bool,
+    /// A program, see `ClientMsg::AddBot`.
+    #[serde(default)]
+    pub bot: bool,
     #[serde(default)]
     pub presence: Presence,
     #[serde(default)]

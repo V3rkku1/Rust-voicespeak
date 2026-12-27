@@ -5,7 +5,7 @@ mod store;
 
 use crate::*;
 use axum::{
-    Router,
+    Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
@@ -322,6 +322,19 @@ async fn download(
     data.ok().and_then(|d| d.ok()).ok_or(StatusCode::NOT_FOUND)
 }
 
+/// Lets a bot write with one request: `POST /hook/{room}/{token}` with `{"content": "…"}`, as to a webhook of Discord.
+async fn hook(
+    State(app): State<Arc<App>>,
+    Path((room, token)): Path<(u32, String)>,
+    Json(body): Json<HashMap<String, serde_json::Value>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let text = body.get("content").and_then(|c| c.as_str()).unwrap_or("");
+    let posted = app.hub().post(&token, room, text);
+    posted
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.0))
+}
+
 /// A server that is ready to be served on any number of listeners.
 pub struct Opened {
     pub router: Router,
@@ -351,6 +364,7 @@ pub fn open(
             post(upload).layer(DefaultBodyLimit::max(MAX_FILE)),
         )
         .route("/files/{id}", get(download))
+        .route("/hook/{room}/{token}", post(hook))
         .with_state(Arc::new(app));
     Ok(Opened {
         router,
