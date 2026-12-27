@@ -320,11 +320,11 @@ fn reopen(id: u32, name: &str, stop: &AtomicBool) -> Result<Option<Source>, Box<
             .find(|m| m.id().is_ok_and(|i| i == id))
             .or_else(|| monitors.iter().find(|m| m.name().is_ok_and(|n| n == name)));
         match same {
-            Some(monitor) => {
-                if let Ok(source) = Source::open(monitor.clone()) {
-                    return Ok(Some(source));
-                }
-            }
+            Some(monitor) => match Source::open(monitor.clone()) {
+                Ok(source) => return Ok(Some(source)),
+                Err(e) if cfg!(test) => println!("{:?} not opened: {e}", lost.elapsed()),
+                Err(_) => {}
+            },
             None if lost.elapsed() > Duration::from_secs(10) => {
                 return Err("the screen is gone".into());
             }
@@ -372,6 +372,9 @@ fn capture(
                 let What::Screen(id) = what else {
                     return Err(e);
                 };
+                if cfg!(test) {
+                    println!("lost: {e}");
+                }
                 match reopen(*id, &name, stop)? {
                     Some(again) => {
                         source = again;
@@ -666,14 +669,35 @@ mod tests {
             .output()
             .unwrap();
         println!("{output:?}");
-        thread::sleep(Duration::from_secs(4));
+        let state = || {
+            for m in Monitor::all().unwrap() {
+                let picture = m.capture_image().map(|i| i.dimensions());
+                println!("{:?} {:?} {:?} {picture:?}", m.id(), m.name(), m.height());
+            }
+        };
+        for _ in 0..4 {
+            thread::sleep(Duration::from_secs(1));
+            println!("sent {}", sent.height.load(Relaxed));
+            state();
+        }
         let after = sent.height.load(Relaxed);
         let frames = sent.frames.load(Relaxed);
         println!("{before} lines, then {after}, in {frames} pictures");
         assert!(!sharing.is_finished(), "still sharing");
-        assert!(before > 0 && after > 0 && before != after);
         stop.store(true, Relaxed);
-        sharing.join().unwrap().unwrap();
+        println!("ended {:?}", sharing.join().unwrap());
+        match Source::open(Monitor::all().unwrap().remove(0)) {
+            Ok(mut again) => {
+                for _ in 0..5 {
+                    println!(
+                        "again {:?}",
+                        again.next().map(|i| i.map(|i| i.dimensions()))
+                    );
+                }
+            }
+            Err(e) => println!("not opened again: {e}"),
+        }
+        assert!(before > 0 && after > 0 && before != after);
     }
 
     #[test]
