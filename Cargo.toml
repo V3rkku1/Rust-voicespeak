@@ -1,6 +1,6 @@
 [package]
 name = "voicespeak"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 # The updater looks for releases here.
 repository = "https://github.com/v3rkku1/Rust-voicespeak"

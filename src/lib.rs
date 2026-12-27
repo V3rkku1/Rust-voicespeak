@@ -21,6 +21,10 @@ pub const MAX_TOPIC: usize = 200;
 pub const MAX_SLOW: u32 = 6 * 3600;
 /// People that a full voice channel can be limited to.
 pub const MAX_LIMIT: u32 = 99;
+/// Different answers of a poll, how long each can be, and how many hours people can vote.
+pub const MAX_ANSWERS: usize = 10;
+pub const MAX_ANSWER: usize = 55;
+pub const MAX_POLL: u32 = 32 * 24;
 /// Four weeks.
 pub const MAX_TIMEOUT: u32 = 28 * 24 * 60;
 pub const MIN_PASSWORD: usize = 8;
@@ -52,7 +56,7 @@ pub const PERMISSIONS: [(u32, &str, &str); 4] = [
     (
         MODERATE_PEOPLE,
         "Moderate Members",
-        "Time out, ban and disconnect people who have no permissions",
+        "Time out, kick, ban and disconnect people who have no permissions",
     ),
     (
         MANAGE_INVITE,
@@ -148,6 +152,10 @@ pub enum ClientMsg {
     RenameServer {
         name: String,
     },
+    /// Uses an uploaded picture for the server, or none.
+    SetIcon {
+        file: Option<String>,
+    },
     /// Replaces the invite code, so that the old one stops working.
     NewInvite,
     /// `file` is the id that uploading it returned.
@@ -156,6 +164,19 @@ pub enum ClientMsg {
         text: String,
         reply: Option<u64>,
         file: Option<String>,
+    },
+    /// A message that people answer by voting. `several` lets everybody choose more than one answer.
+    Poll {
+        place: Place,
+        question: String,
+        answers: Vec<String>,
+        several: bool,
+        hours: u32,
+    },
+    /// Votes for the answer at this position, or takes the vote back.
+    Vote {
+        id: u64,
+        answer: usize,
     },
     Edit {
         id: u64,
@@ -208,6 +229,7 @@ pub enum ClientMsg {
     DeleteRoom {
         id: u32,
     },
+    /// Making somebody else the owner makes the owner a moderator.
     SetRole {
         id: u32,
         role: Role,
@@ -225,6 +247,12 @@ pub enum ClientMsg {
         id: u32,
         banned: bool,
     },
+    /// Takes somebody off the server until they join again with the invite.
+    Kick {
+        id: u32,
+    },
+    /// The same for the one who sends it.
+    Leave,
     /// Keeps somebody from writing, reacting and talking. 0 ends it.
     TimeOut {
         id: u32,
@@ -297,6 +325,9 @@ pub struct Server {
     /// From the highest to the lowest.
     #[serde(default)]
     pub badges: Vec<Badge>,
+    /// File id of the server's picture.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -312,6 +343,8 @@ pub struct Room {
     pub slow: u32,
     /// How many people fit in, or 0 for any number.
     pub limit: u32,
+    /// Ids of the badges that let people see it. Empty is for everyone, and moderators see every room.
+    pub roles: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,11 +368,25 @@ pub struct Chat {
     /// Written by the server because the author joined.
     #[serde(default)]
     pub joined: bool,
+    /// The question is the text.
+    #[serde(default)]
+    pub poll: Option<Poll>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Poll {
+    /// Each with those who voted for it.
+    pub answers: Vec<(String, Vec<u32>)>,
+    pub several: bool,
+    /// Milliseconds since the Unix epoch.
+    pub ends: u64,
 }
 
 /// The start of the message being answered, or `None` if it was deleted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub original: Option<(u32, String)>,
 }
 
@@ -361,6 +408,9 @@ pub struct Person {
     pub status: String,
     pub online: bool,
     pub banned: bool,
+    /// Left or was kicked. Still sent, because their messages stay.
+    #[serde(default)]
+    pub gone: bool,
     pub voice: Option<u32>,
     pub sharing: bool,
     pub muted: bool,

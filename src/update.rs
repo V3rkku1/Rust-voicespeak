@@ -40,6 +40,11 @@ fn version(text: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
+/// Where GitHub answers. Tests put something else there.
+pub fn api() -> String {
+    env::var("VOICESPEAK_UPDATES").unwrap_or("https://api.github.com".into())
+}
+
 /// Replaces this program if there is a newer one, and returns the new version. It runs from the next start on.
 pub fn update() -> Result<Option<String>, Box<dyn Error>> {
     let exe = env::current_exe()?;
@@ -51,12 +56,11 @@ pub fn update() -> Result<Option<String>, Box<dyn Error>> {
         return Ok(None);
     }
     let repository = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/");
-    let api = env::var("VOICESPEAK_UPDATES").unwrap_or("https://api.github.com".into());
     let client = reqwest::blocking::Client::builder()
         .user_agent("voicespeak")
         .timeout(Duration::from_secs(300))
         .build()?;
-    let latest = client.get(format!("{api}/repos/{repository}/releases/latest"));
+    let latest = client.get(format!("{}/repos/{repository}/releases/latest", api()));
     let release: Release = latest.send()?.error_for_status()?.json()?;
     if version(&release.tag_name) <= version(env!("CARGO_PKG_VERSION")) {
         return Ok(None);

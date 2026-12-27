@@ -3,35 +3,56 @@
 Group chat as a native desktop app in Rust. One of you hosts it with a click, the others join with a link.
 
 - **Hosting inside the app**, free, encrypted, without setting anything up on most routers
-- Accounts, invite links, profile pictures and a list of all your servers
+- An account that is made on your computer at the first start. After that, a friend's invite link is all you need
+- Connected to all your servers at once, with their unread messages and mentions in the list on the left. A call goes
+  on while you look at another server
 - Text channels and direct messages with replies, editing, deleting, pinning, search and typing notices. Unread
   channels light up, a red number counts mentions, and a line shows where the new messages start
 - 1906 color emoji, for messages and reactions, with a picker and `:names:`
-- Mentions with @, also @everyone and @here, clickable links, **bold**, *italic*, underlined, ~~struck~~, `code`,
-  spoilers, titles, quotes and lists
+- Polls with up to 10 answers, for one hour to one week
+- Mentions with @, also of roles, @everyone and @here, clickable links, **bold**, *italic*, underlined, ~~struck~~,
+  `code`, spoilers, titles, quotes and lists
 - Profiles with a picture, a color, some words about yourself and a status. Online, Idle, Do Not Disturb or Invisible
-- Channels in categories that fold, with a topic, slow mode, and a limit of people for voice
+- Channels in categories that fold, with a topic, slow mode, and a limit of people for voice. Private channels are
+  visible only to the roles you choose
+- Mute a server, a channel or a conversation, mark it as read, and block people
 - Sounds for messages, mentions and people joining or leaving a call
 - File sharing up to 10 MB, with previews of pictures. Ctrl+V sends a picture from the clipboard
 - Voice channels with mute, deafen, push-to-talk, noise suppression, a volume for each person and three voice qualities
 - Screen share from 144p at 15 frames per second to 4K at 120, several at once, with full screen viewing
 - Roles with a color and permissions, which the owner makes and gives: for channels, messages, people and the invite
-  link. Moderators have all of these permissions. They can also time people out, disconnect them and ban them
+  link. Moderators have all of these permissions. They can also time people out, disconnect, kick and ban them.
+  The owner can hand the server to somebody else, and give it a picture
 - Six themes, any accent color, columns or floating cards, compact messages, corners and size
 - Updates itself from this repository's releases
 
 | Key | |
 | --- | --- |
 | Ctrl+K | Go to a channel or person |
+| Up in an empty message | Edit your last message |
 | Shift+Enter | New line |
 | Tab after @ or : and some letters | Take the first name or emoji |
 | `/me`, `/spoiler`, `/nick` | Say it in italics, hide it until it is clicked, change your name |
 
+## Your account
+
+The first start asks for your name and, if you like, a picture. Type your user name at GitHub to take both from there.
+That only looks up what everybody can see at GitHub. It does not log in, and it does not prove who you are.
+
+The account is a random key in a file on your computer, because there is no central place that could keep it. Every
+server gets a password of its own that is made from the key, so you never type one.
+
+- **Copy my recovery code** in the settings, and keep it somewhere safe. On another computer choose **I already have an
+  account**, use the same name, and join your servers with their links again. Whoever has the code has your account, and
+  without it nobody can bring the account back.
+- If you chose a password in an older version, everything goes on as before. On another computer use **Log in** with
+  that password.
+
 ## Host for your friends
 
-1. Open Voicespeak, choose **Host**, pick a name and password, and press **Start hosting**.
+1. Open Voicespeak, press **+**, choose **Host**, and press **Start hosting**.
 2. Press **Invite friends**, copy the link and send it.
-3. They choose **Join** and paste the link.
+3. They open Voicespeak, paste the link under **Join**, and are in.
 
 **Stop hosting** is in the same window and in the menu under the server's name. Closing the app stops it too. Accounts,
 messages and files are kept, and the server starts again together with the app.
@@ -44,7 +65,8 @@ makers. They limit the speed and promise nothing, so a shared screen can be slow
 
 - press **Hide my address with a free tunnel**. It downloads Cloudflare's `cloudflared` and goes through their
   network. No account is needed, but the link changes every time you start hosting, and Cloudflare could read the
-  traffic; or
+  traffic. Send the new link to your friends then. They right-click the server in the list and choose **It has a new
+  link**; or
 - forward TCP port 47800 to your computer in the router's settings, and replace the address in the link with your
   public one; or
 - let the friend with the better router host, or use a free server, see below.
@@ -90,8 +112,8 @@ This needs no domain name, and nobody's computer has to run. This repository has
 
        curl -fsSL https://raw.githubusercontent.com/V3rkku1/Rust-voicespeak/HEAD/oracle.sh | bash
 
-4. After about 10 minutes it prints an invite link. In the app choose **Join**, paste it, and create your account at
-   once, because the first one becomes the owner. Then send the link to your friends.
+4. After about 10 minutes it prints an invite link. In the app choose **Join** and paste it at once, because the first
+   one who joins becomes the owner. Then send the link to your friends.
 
 The server then updates itself every night between 4 and 5 (UTC), which can interrupt a call for some seconds. Like the
 apps, it follows only full releases of this repository, never pre-releases. Until there is a full release it stays as it
@@ -125,8 +147,8 @@ memory and hardly any processor time.
        INVITE=a-long-code-that-nobody-guesses
 
 4. Run `docker compose up -d --build`. Caddy gets an HTTPS certificate by itself.
-5. In the app, choose Join, enter `wss://chat.example.com/` followed by your invite code, and create your account at
-   once, because the first one becomes the owner.
+5. In the app, choose Join and enter `wss://chat.example.com/` followed by your invite code at once, because the first
+   one who joins becomes the owner.
 6. Press **Invite friends** and send the link. Without the code nobody can create an account.
 
 At home the same works if your router forwards ports 80 and 443 to the computer. A private network such as Tailscale or
@@ -145,7 +167,7 @@ can be read on the way, so do not open this port to the internet.
 | --- | --- |
 | Update | `git pull && docker compose up -d --build` |
 | See problems | `docker compose logs voicespeak` |
-| Someone forgot their password | `docker compose exec voicespeak voicespeak-server reset-password NAME` |
+| Someone lost their account or password | `docker compose exec voicespeak voicespeak-server reset-password NAME` |
 | Back up | `docker compose stop voicespeak && docker compose cp voicespeak:/data backup && docker compose start voicespeak` |
 
 `docker compose down -v` deletes all messages, files and accounts. Without `-v` they stay.
@@ -181,8 +203,8 @@ or VideoToolbox, whichever works first, and goes back to the processor if none d
 
 ## Releases and updates
 
-1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.5.2 is ready.
-2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.5.2&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.5.2&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A%5BVoicespeak%20for%20Windows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Fdownload%2Fv0.5.2%2Fvoicespeak-windows-x86_64.exe%29%0A%0AThe%20file%20appears%20about%2015%20minutes%20after%20this%20release%20is%20published.%20On%20Linux%20and%20macOS%2C%20build%20it%20from%20the%20source%20as%20the%20README%20describes.%0A%0A%23%23%20First%20start%0A%0AWindows%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20Sharing%20a%20screen%20shares%20its%20sound%20too%20%28Windows%2010%20version%202004%20or%20newer%29%0A-%20Sharing%20goes%20on%20when%20a%20game%20switches%20to%20full%20screen%0A-%20A%20volume%20button%20for%20each%20friend%20in%20the%20call%2C%20up%20to%20400%25%2C%20and%20separately%20for%20the%20screen%20they%20share%0A%0AEverybody%20in%20a%20call%20needs%20this%20version%2C%20and%20the%20server%20too.%20An%20older%20app%20has%20trouble%20showing%20screens%20shared%20with%20sound.%0A)**. For a later version change the tag, the title and the list of news. With `&prerelease=1` at the end it becomes a pre-release, which installed apps and servers do not update to.
+1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push. Version 0.6.0 is ready.
+2. Open the **[prefilled release page](https://github.com/V3rkku1/Rust-voicespeak/releases/new?tag=v0.6.0&target=claude%2Fmagical-keller-01gv7k&title=Voicespeak%200.6.0&body=Voice%2C%20chat%20and%20screen%20share%20for%20you%20and%20your%20friends.%20Host%20it%20yourself%20with%20one%20click%2C%20for%20free.%0A%0A%23%23%20Download%0A%0A%5BVoicespeak%20for%20Windows%5D%28https%3A%2F%2Fgithub.com%2FV3rkku1%2FRust-voicespeak%2Freleases%2Fdownload%2Fv0.6.0%2Fvoicespeak-windows-x86_64.exe%29%0A%0AThe%20file%20appears%20about%2015%20minutes%20after%20this%20release%20is%20published.%20On%20Linux%20and%20macOS%2C%20build%20it%20from%20the%20source%20as%20the%20README%20describes.%0A%0A%23%23%20First%20start%0A%0AWindows%20shows%20%22Windows%20protected%20your%20PC%22%2C%20because%20the%20program%20is%20not%20signed.%20Choose%20More%20info%2C%20then%20Run%20anyway.%0A%0AAfter%20that%20it%20updates%20itself.%0A%0A%23%23%20New%0A%0A-%20The%20first%20start%20makes%20your%20account.%20After%20that%2C%20a%20friend%27s%20invite%20link%20is%20all%20you%20need%0A-%20Connected%20to%20all%20your%20servers%20at%20once%2C%20with%20their%20unread%20messages%20and%20mentions%0A-%20Private%20channels%2C%20polls%2C%20roles%2C%20reactions%2C%20categories%2C%20slow%20mode%20and%20time-outs%0A-%20Mute%20servers%20and%20channels%2C%20block%20people%2C%20leave%20servers%2C%20kick%20people%2C%20hand%20over%20a%20server%0A-%20Sharing%20a%20screen%20shares%20its%20sound%20too%20%28Windows%2010%20version%202004%20or%20newer%29%0A-%20A%20volume%20button%20for%20each%20friend%20in%20the%20call%2C%20and%20separately%20for%20the%20screen%20they%20share%0A%0AEverybody%20needs%20this%20version%2C%20and%20the%20server%20too.%0A)**. For a later version change the tag, the title and the list of news. With `&prerelease=1` at the end it becomes a pre-release, which installed apps and servers do not update to.
 3. Press **Publish release**. That builds the app for Windows and adds `voicespeak-windows-x86_64.exe` after about 15
    minutes. For other systems, build it from the source. Those apps do not update themselves.
 
@@ -196,15 +218,18 @@ More info, then Run anyway.
 
 ## Limits
 
-- Roles, profiles, time-outs and the like need this version on the server too. Older apps can still connect, but do not
-  show them. Once a new server has started, its database cannot be opened by an older one.
+- What is new in a version works only if the server has that version too. Older apps can still connect, but do not show
+  it. Once a new server has started, its database cannot be opened by an older one.
 - Emoji have color in messages, but not while you type them. Skin tones are shown without the tone.
 - Use headphones: there is no echo cancellation.
 - Sharing the sound of a screen needs Windows 10 version 2004 or newer, and is mono. Everybody can hear it, with any
   system. Without the graphics card, four cores of a server processor reached about 90 frames per
   second in 1080p and 20 in 4K. The app shows the speed you really get.
 - There is no end-to-end encryption: whoever runs the server can read and hear everything, direct messages included.
-- A forgotten password can only be reset on a server that runs on its own.
+- A lost account or password can only be reset on a server that runs on its own.
+- There are no threads, webcam pictures, GIF search, stickers, emoji of your own, soundboard, voice messages, events,
+  bots or friends list.
+- Blocking hides somebody's messages for you. It does not silence them in a call: turn down their volume there.
 - An account is connected from one device at a time. Connecting from another ends the first connection.
 - On Wayland, push-to-talk may work only while the app's window is focused.
 - Files stay until their message is deleted. There is no limit on their total size.

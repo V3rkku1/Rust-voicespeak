@@ -19,7 +19,10 @@ use std::{
 use tokio::runtime::Runtime;
 use voicespeak::server;
 
-use crate::{link::fingerprint, peer};
+use crate::{
+    link::{fingerprint, identity},
+    peer,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -60,6 +63,8 @@ pub struct Host {
     pub empty: bool,
     /// The invite code at the start.
     pub invite: String,
+    /// The same as in the links for friends, see `link::identity`.
+    pub identity: String,
     dir: PathBuf,
     port: u16,
     shared: Arc<Mutex<Shared>>,
@@ -112,7 +117,7 @@ impl Host {
             process: None,
             stopped: false,
         }));
-        let peer = runtime.block_on(peer::serve(peer_key(dir)?, port))?;
+        let peer = runtime.block_on(peer::serve(own_key(&dir.join("peer.key"))?, port))?;
         let (endpoint, state, changed) = (peer.clone(), shared.clone(), repaint.clone());
         runtime.spawn(async move {
             endpoint.online().await;
@@ -123,8 +128,10 @@ impl Host {
         let (stop, stopped) = mpsc::channel();
         let (done, is_done) = mpsc::channel();
         let state = shared.clone();
+        let rest = format!("{id}/{pin}");
+        let identity = identity(&format!("voice://{rest}"));
         thread::spawn(move || {
-            keep_port_open(&format!("{id}/{pin}"), &stopped, |direct| {
+            keep_port_open(&rest, &stopped, |direct| {
                 state.lock().unwrap().direct = direct;
                 repaint();
             });
@@ -134,6 +141,7 @@ impl Host {
             address: format!("ws://127.0.0.1:{port}"),
             empty: opened.empty,
             invite: opened.invite,
+            identity,
             dir: dir.into(),
             port,
             shared,
@@ -220,16 +228,15 @@ fn certificate(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((fs::read(certificate)?, fs::read(key)?))
 }
 
-/// The public key stays the same too.
-fn peer_key(dir: &Path) -> Result<[u8; 32]> {
-    let path = dir.join("peer.key");
+/// A secret key that is made the first time, and then stays the same.
+pub fn own_key(path: &Path) -> Result<[u8; 32]> {
     if !path.exists() {
-        write_private(&path, &iroh::SecretKey::generate().to_bytes())?;
+        write_private(path, &iroh::SecretKey::generate().to_bytes())?;
     }
     Ok(fs::read(path)?.as_slice().try_into()?)
 }
 
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

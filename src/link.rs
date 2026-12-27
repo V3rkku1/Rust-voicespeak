@@ -56,6 +56,18 @@ pub fn urls(address: &str) -> Vec<String> {
     }
 }
 
+/// What a server stays the same by, whatever its address is at the moment: the keys that it has to prove, or its name.
+/// Passwords are made from this, so nothing can be left out that a false server would need to change.
+pub fn identity(address: &str) -> String {
+    let Some(rest) = address.strip_prefix(OWN) else {
+        return address.to_lowercase();
+    };
+    let (ways, pin) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut keys: Vec<_> = ways.split(',').filter(|w| !w.contains(':')).collect();
+    keys.sort_unstable();
+    format!("{OWN}{}/{pin}", keys.join(",")).to_lowercase()
+}
+
 /// Plain `ws://` is fine on this computer, but anywhere else the network can read it.
 pub fn is_exposed(address: &str) -> bool {
     let Some(host) = address.strip_prefix("ws://") else {
@@ -166,6 +178,21 @@ mod tests {
             (own.0, own.1, None),
             "addresses parse again"
         );
+        let same = |a, b| identity(&split(a).0) == identity(&split(b).0);
+        let home = "voice://1.2.3.4:5,10.0.0.2:5,ab12/ff/abc";
+        assert!(same(home, "voice://9.9.9.9:5,ab12/ff/new"), "it moved");
+        assert!(same("https://Chat.test/abc", "wss://chat.test/other"));
+        for other in [
+            "voice://1.2.3.4:5,ab12/ee/abc",
+            "voice://1.2.3.4:5,cd34/ff/abc",
+            "voice://1.2.3.4:5,ab12,cd34/ff/abc",
+            "voice://1.2.3.4:5/ff/abc",
+            "voice://1.2.3.4:5,ab12",
+            "wss://1.2.3.4:5/abc",
+        ] {
+            assert!(!same(home, other), "{other}");
+        }
+        assert!(!same("ws://chat.test", "wss://chat.test"));
         assert!(is_exposed("ws://chat.test") && is_exposed("ws://192.168.0.2:3000"));
         assert!(!is_exposed("wss://chat.test") && !is_exposed("ws://127.0.0.1:3000"));
     }

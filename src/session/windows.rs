@@ -31,6 +31,44 @@ pub struct Managing {
     badge: Option<Badge>,
 }
 
+/// A poll that is being written.
+pub struct Asking {
+    question: String,
+    answers: Vec<String>,
+    several: bool,
+    hours: u32,
+}
+
+impl Default for Asking {
+    fn default() -> Self {
+        Self {
+            question: String::new(),
+            answers: vec![String::new(); 2],
+            several: false,
+            hours: 24,
+        }
+    }
+}
+
+const POLLS: [(u32, &str); 6] = [
+    (1, "1 hour"),
+    (4, "4 hours"),
+    (8, "8 hours"),
+    (24, "1 day"),
+    (72, "3 days"),
+    (168, "1 week"),
+];
+
+/// How long until this moment, in the largest unit that fits.
+fn left(until: u64) -> String {
+    match until.saturating_sub(now()).div_ceil(60_000) {
+        0 => "over".into(),
+        minutes @ 1..=90 => format!("{minutes} min left"),
+        minutes @ 91..=2880 => format!("{} h left", minutes / 60),
+        minutes => format!("{} days left", minutes / 1440),
+    }
+}
+
 const PRESENCES: [(Presence, &str); 4] = [
     (Presence::Online, "Online"),
     (Presence::Idle, "Idle"),
@@ -180,7 +218,7 @@ impl Session {
             return true;
         }
         ui.separator();
-        if chat.author == self.me && !chat.joined && menu_item(ui, "Edit message", "✏", None) {
+        if self.may_edit(&chat) && menu_item(ui, "Edit message", "✏", None) {
             action = Some(Action::Edit(id));
         }
         if menu_item(ui, "Reply", "↩", None) {
@@ -250,10 +288,12 @@ impl Session {
             if !p.status.is_empty() {
                 text::show(ui, &p.status, &[]);
             }
-            let left = p.timed_out_until.saturating_sub(now()).div_ceil(60_000);
-            if left > 0 {
-                let text = format!("Timed out for {left} more min");
+            if p.timed_out_until > now() {
+                let text = format!("Timed out, {}", left(p.timed_out_until));
                 ui.label(RichText::new(text).color(alert(ui)));
+            }
+            if p.gone {
+                ui.label(RichText::new("Not on this server any more").color(dim(ui)));
             }
             if !p.bio.is_empty() {
                 ui.separator();
@@ -263,7 +303,7 @@ impl Session {
             self.badges_of(ui, env, &p);
             ui.separator();
             match id == self.me {
-                true => self.own_menu(ui, env, &p),
+                true => self.own_menu(ui, &p),
                 false => self.person_menu(ui, env, &p),
             }
         });
@@ -272,7 +312,7 @@ impl Session {
 
     /// The roles of a person, which the owner can change here.
     fn badges_of(&self, ui: &mut Ui, env: &Env, p: &Person) {
-        let owner = self.role() == Role::Owner;
+        let owner = self.role() == Role::Owner && !p.gone;
         let has = |b: &&Badge| owner || p.badges.contains(&b.id);
         let shown: Vec<_> = self.server.badges.iter().filter(has).collect();
         if shown.is_empty() && p.role == Role::Member {
@@ -315,7 +355,7 @@ impl Session {
         });
     }
 
-    fn own_menu(&mut self, ui: &mut Ui, env: &Env, me: &Person) -> bool {
+    fn own_menu(&mut self, ui: &mut Ui, me: &Person) -> bool {
         ui.spacing_mut().item_spacing.y = 2.0;
         for (presence, name) in PRESENCES {
             let space = egui::Atom::default().atom_size(vec2(14.0, 14.0));
@@ -327,7 +367,8 @@ impl Session {
             };
             paint_presence(ui, at, 6.0, Some(presence), back);
             if row.clicked() {
-                env.net.send(&ClientMsg::SetPresence(presence));
+                let msg = ClientMsg::SetPresence(presence);
+                self.wants.push(Want::Everywhere(msg));
                 return true;
             }
         }
@@ -353,7 +394,15 @@ impl Session {
         let me = self.person(self.me);
         let above = me.is_some_and(|me| me.may(MODERATE_PEOPLE) && me.rank() > p.rank());
         let red = Some(alert(ui));
-        if self.role() == Role::Owner {
+        let blocked = self.quiet.people.contains(&p.id);
+        let label = if blocked { "Unblock" } else { "Block" };
+        if menu_item(ui, label, "", None) {
+            match blocked {
+                true => self.quiet.people.remove(&p.id),
+                false => self.quiet.people.insert(p.id),
+            };
+        }
+        if self.role() == Role::Owner && !p.gone {
             let (label, role) = match p.role {
                 Role::Member => ("Make moderator", Role::Moderator),
                 _ => ("Make regular member", Role::Member),
@@ -361,8 +410,12 @@ impl Session {
             if menu_item(ui, label, "", None) {
                 env.net.send(&ClientMsg::SetRole { id: p.id, role });
             }
+            if !p.banned && menu_item(ui, "Make the owner", "👑", None) {
+                self.ask = Some(Ask::NewOwner(p.id));
+                return true;
+            }
         }
-        if !above {
+        if !above || p.gone && !p.banned {
             return false;
         }
         let time_out = |minutes| env.net.send(&ClientMsg::TimeOut { id: p.id, minutes });
@@ -384,6 +437,10 @@ impl Session {
         }
         if p.voice.is_some() && menu_item(ui, "Disconnect from voice", "📞", red) {
             env.net.send(&ClientMsg::Disconnect { id: p.id });
+        }
+        if !p.gone && !p.banned && menu_item(ui, "Kick", "", red) {
+            self.ask = Some(Ask::Kick(p.id));
+            return true;
         }
         let label = if p.banned { "Lift ban" } else { "Ban" };
         if menu_item(ui, label, "🚫", red) {
@@ -456,6 +513,9 @@ impl Session {
                 };
                 ui.add(egui::Slider::new(&mut room.limit, 0..=MAX_LIMIT).custom_formatter(shown));
             }
+            if !new {
+                self.choose_audience(ui, &mut room.roles);
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let red = alert(ui);
@@ -492,6 +552,157 @@ impl Session {
         }
     }
 
+    /// Which roles can see a channel.
+    fn choose_audience(&self, ui: &mut Ui, roles: &mut Vec<u32>) {
+        ui.add_space(6.0);
+        heading(ui, "Who can see it");
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(roles.is_empty(), "Everyone").clicked() {
+                roles.clear();
+            }
+            for b in &self.server.badges {
+                let on = roles.contains(&b.id);
+                if ui.selectable_label(on, &b.name).clicked() {
+                    match on {
+                        true => roles.retain(|r| *r != b.id),
+                        false => roles.push(b.id),
+                    }
+                }
+            }
+        });
+        let text = if self.server.badges.is_empty() {
+            "To make it private, first create a role in the server settings."
+        } else if roles.is_empty() {
+            "Choose roles to make it private."
+        } else {
+            "Only people with one of these roles, and moderators."
+        };
+        ui.label(RichText::new(text).small().color(dim(ui)));
+    }
+
+    pub fn poll_window(&mut self, ctx: &egui::Context, env: &Env) {
+        let (Some(mut poll), View::Chat(place)) = (self.asking.take(), self.view) else {
+            return;
+        };
+        let modal = egui::Modal::new("poll".into()).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(bold("Create a poll").size(20.0));
+            let hint = "What would you like to ask?";
+            // Typing goes on in the first empty field, also after adding one.
+            let mut idle = ui.memory(|m| m.focused().is_none());
+            let mut next = |empty: bool, field: egui::Response| {
+                if idle && empty {
+                    field.request_focus();
+                    idle = false;
+                }
+            };
+            let question = field(ui, "Question", &mut poll.question, 300, hint);
+            next(poll.question.is_empty(), question);
+            for (i, answer) in poll.answers.iter_mut().enumerate() {
+                let edit = field(ui, &format!("Answer {}", i + 1), answer, MAX_ANSWER, "");
+                next(answer.is_empty(), edit);
+            }
+            ui.add_space(6.0);
+            if poll.answers.len() < MAX_ANSWERS && ui.button("Add another answer").clicked() {
+                poll.answers.push(String::new());
+            }
+            toggle(ui, &mut poll.several, "Allow several answers");
+            ui.horizontal_wrapped(|ui| {
+                for (hours, name) in POLLS {
+                    ui.selectable_value(&mut poll.hours, hours, name);
+                }
+            });
+            ui.add_space(12.0);
+            let answers = poll.answers.iter().map(|a| a.trim());
+            let answers: Vec<_> = answers.filter(|a| !a.is_empty()).collect();
+            let ready = !poll.question.trim().is_empty() && answers.len() >= 2;
+            ui.horizontal(|ui| {
+                if ui.add_enabled(ready, primary(ui, "Post")).clicked() {
+                    env.net.send(&ClientMsg::Poll {
+                        place,
+                        question: poll.question.clone(),
+                        answers: answers.iter().map(|a| a.to_string()).collect(),
+                        several: poll.several,
+                        hours: poll.hours,
+                    });
+                    return true;
+                }
+                ui.button("Cancel").clicked()
+            })
+            .inner
+        });
+        if !modal.inner && !modal.should_close() {
+            self.asking = Some(poll);
+        }
+    }
+
+    /// The answers of a poll under its question, with how many chose each.
+    pub(super) fn poll(&self, ui: &mut Ui, id: u64, poll: &Poll, action: &mut Option<Action>) {
+        let voters: HashSet<_> = poll.answers.iter().flat_map(|(_, who)| who).collect();
+        let over = poll.ends <= now();
+        let width = ui.available_width().min(420.0);
+        for (i, (answer, who)) in poll.answers.iter().enumerate() {
+            let sense = if over { Sense::hover() } else { Sense::click() };
+            let (rect, row) = ui.allocate_exact_size(vec2(width, 36.0), sense);
+            let mine = who.contains(&self.me);
+            let share = who.len() as f32 / voters.len().max(1) as f32;
+            let text = format!("{} — {:.0}%", who.len(), share * 100.0);
+            row.widget_info(|| {
+                let label = format!("{answer}, {text}");
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, !over, mine, label)
+            });
+            let visuals = ui.visuals();
+            let painter = ui.painter();
+            painter.rect_filled(rect, 6, visuals.extreme_bg_color);
+            let color = if mine {
+                accent(ui).gamma_multiply(0.45)
+            } else {
+                visuals.widgets.active.bg_fill
+            };
+            let filled = rect.with_max_x(rect.left() + rect.width() * share);
+            painter.rect_filled(filled, 6, color);
+            if mine || row.hovered() && !over || row.has_focus() {
+                let line = (1.0, accent(ui));
+                painter.rect_stroke(rect, 6, line, egui::StrokeKind::Inside);
+            }
+            let font = TextStyle::Body.resolve(ui.style());
+            let count = painter.layout_no_wrap(text, font.clone(), visuals.text_color());
+            let at = Align2::RIGHT_CENTER
+                .anchor_size(rect.right_center() - vec2(12.0, 0.0), count.size());
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                answer.clone(),
+                font,
+                visuals.strong_text_color(),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(at.left() - rect.left() - 24.0);
+            let answer = painter.layout_job(job);
+            let left = Align2::LEFT_CENTER
+                .anchor_size(rect.left_center() + vec2(12.0, 0.0), answer.size());
+            painter.galley(left.min, answer, Color32::PLACEHOLDER);
+            painter.galley(at.min, count, Color32::PLACEHOLDER);
+            let clicked = row.clicked();
+            if !who.is_empty() {
+                let names: Vec<_> = who.iter().map(|w| self.name(*w)).collect();
+                row.on_hover_text(names.join(", "));
+            }
+            if clicked {
+                *action = Some(Action::Vote(id, i));
+            }
+        }
+        let votes = if voters.len() == 1 {
+            "person voted"
+        } else {
+            "people voted"
+        };
+        let several = if poll.several {
+            ", several answers possible"
+        } else {
+            ""
+        };
+        let text = format!("{} {votes}, {}{several}", voters.len(), left(poll.ends));
+        ui.label(RichText::new(text).small().color(dim(ui)));
+    }
+
     pub fn manage(&mut self) {
         self.managing = Some(Managing {
             tab: 0,
@@ -506,10 +717,20 @@ impl Session {
         };
         let tabs = [(self.server.name.as_str(), "Overview"), ("", "Roles")];
         let mut tab = m.tab;
-        let (close, _) = pages(ctx, "server settings", &tabs, &mut tab, None, |ui, tab| {
+        let close = pages(ctx, "server settings", &tabs, &mut tab, |ui, tab| {
             if tab == 1 {
                 return self.roles_page(ui, env, &mut m.badge);
             }
+            heading(ui, "Server picture");
+            ui.horizontal(|ui| {
+                avatar(ui, &self.server.name, self.icon(), 64.0, None);
+                if ui.add(primary(ui, "Change picture")).clicked() {
+                    self.files.pick_icon();
+                }
+                if self.server.icon.is_some() && ui.button("Remove picture").clicked() {
+                    env.net.send(&ClientMsg::SetIcon { file: None });
+                }
+            });
             field(ui, "Server name", &mut m.name, MAX_NAME, "");
             ui.add_space(8.0);
             let changed = !m.name.trim().is_empty() && m.name != self.server.name;

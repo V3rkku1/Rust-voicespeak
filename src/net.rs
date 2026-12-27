@@ -22,7 +22,6 @@ pub enum Event {
     Notice(String),
     /// The user chose this file to send.
     Picked(std::path::PathBuf),
-    PickedAvatar(std::path::PathBuf),
     Closed(String),
 }
 

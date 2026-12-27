@@ -359,11 +359,11 @@ pub fn menu_item(ui: &mut Ui, label: &str, glyph: &str, color: Option<Color32>) 
 }
 
 /// An entry in a list of pages.
-pub fn tab(ui: &mut Ui, name: &str, selected: bool, color: Option<Color32>) -> Response {
-    let color = color.unwrap_or(match selected {
+pub fn tab(ui: &mut Ui, name: &str, selected: bool) -> Response {
+    let color = match selected {
         true => ui.visuals().strong_text_color(),
         false => dim(ui),
-    });
+    };
     let label = RichText::new(name).color(color);
     let button = egui::Button::new((label, egui::Atom::grow()))
         .fill(match selected {
@@ -412,8 +412,15 @@ pub fn icon(ui: &mut Ui, glyph: &str, label: &str, color: Option<Color32>, size:
     response.on_hover_text(label)
 }
 
-/// One entry in the list of servers.
-pub fn server(ui: &mut Ui, title: &str, hint: &str, here: bool) -> Response {
+/// One entry in the list of servers. `unread` tells whether anything is new, and how much of it needs attention.
+pub fn server(
+    ui: &mut Ui,
+    title: &str,
+    hint: &str,
+    here: bool,
+    picture: Option<TextureHandle>,
+    (unread, count): (bool, u32),
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, here, hint));
     let pointed = response.hovered() || response.has_focus();
@@ -432,11 +439,33 @@ pub fn server(ui: &mut Ui, title: &str, hint: &str, here: bool) -> Response {
         ui.visuals().text_color()
     };
     let font = FontId::proportional(18.0);
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, initials, font, color);
+    match picture {
+        Some(picture) => egui::Image::new(&picture)
+            .corner_radius(corner)
+            .paint_at(ui, rect),
+        None => {
+            let center = Align2::CENTER_CENTER;
+            ui.painter()
+                .text(rect.center(), center, initials, font, color);
+        }
+    }
+    if count > 0 {
+        let font = FontId::proportional(12.0);
+        let text = ui
+            .painter()
+            .layout_no_wrap(count.to_string(), font, Color32::WHITE);
+        let size = vec2((text.size().x + 10.0).max(18.0), 18.0);
+        let pill = Align2::RIGHT_BOTTOM.anchor_size(rect.right_bottom() + vec2(4.0, 4.0), size);
+        let painter = ui.painter();
+        painter.rect_filled(pill.expand(3.0), 12, ui.visuals().panel_fill);
+        painter.rect_filled(pill, 9, RED);
+        let at = Align2::CENTER_CENTER.anchor_size(pill.center(), text.size());
+        painter.galley(at.min, text, Color32::WHITE);
+    }
     let height = match (here, pointed) {
         (true, _) => 40.0,
         (_, true) => 20.0,
+        _ if unread => 8.0,
         _ => 0.0,
     };
     let id = response.id.with("mark");

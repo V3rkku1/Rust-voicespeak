@@ -28,6 +28,7 @@ pub struct User {
     pub name: String,
     pub role: Role,
     pub banned: bool,
+    pub gone: bool,
     pub avatar: Option<String>,
     pub status: String,
     pub presence: Presence,
@@ -97,7 +98,12 @@ const PRESENCES: [Presence; 4] = [
 
 /// The columns that `user` reads.
 const USER: &str = "id, name, role, banned, avatar, status, presence, bio, color, timeout,
-    (SELECT group_concat(badge) FROM (SELECT badge FROM user_badges WHERE user = users.id ORDER BY badge))";
+    (SELECT group_concat(badge) FROM (SELECT badge FROM user_badges WHERE user = users.id ORDER BY badge)), gone";
+
+/// Numbers that SQLite keeps as text, with commas between them.
+fn numbers(text: &str) -> Vec<u32> {
+    text.split(',').filter_map(|n| n.parse().ok()).collect()
+}
 
 fn user(row: &Row) -> rusqlite::Result<User> {
     let role = ROLES[row.get::<_, usize>(2)?.min(ROLES.len() - 1)];
@@ -112,12 +118,8 @@ fn user(row: &Row) -> rusqlite::Result<User> {
         bio: row.get(7)?,
         color: row.get(8)?,
         timed_out_until: row.get(9)?,
-        badges: row
-            .get::<_, Option<String>>(10)?
-            .iter()
-            .flat_map(|ids| ids.split(','))
-            .filter_map(|id| id.parse().ok())
-            .collect(),
+        badges: numbers(&row.get::<_, Option<String>>(10)?.unwrap_or_default()),
+        gone: row.get(11)?,
     })
 }
 
@@ -180,6 +182,19 @@ CREATE TABLE user_badges(
 PRAGMA user_version = 4;
 ";
 
+// `roles` keeps the numbers of deleted ones, so that a private room never becomes public by itself.
+const VERSION_5: &str = "
+ALTER TABLE users ADD gone INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD roles TEXT NOT NULL DEFAULT '';
+CREATE TABLE polls(
+    message INTEGER PRIMARY KEY REFERENCES messages ON DELETE CASCADE,
+    answers TEXT NOT NULL, several INTEGER NOT NULL, ends INTEGER NOT NULL);
+CREATE TABLE votes(
+    message INTEGER NOT NULL REFERENCES polls ON DELETE CASCADE, answer INTEGER NOT NULL, user INTEGER NOT NULL,
+    PRIMARY KEY(message, answer, user)) WITHOUT ROWID;
+PRAGMA user_version = 5;
+";
+
 #[cfg(test)]
 pub fn create_version_3(dir: &Path) {
     let db = Connection::open(dir.join("voicespeak.db")).unwrap();
@@ -212,8 +227,8 @@ impl Store {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
         match db.query_row("PRAGMA user_version", [], |r| r.get(0))? {
-            version @ 0..=4 => {
-                let steps = [SCHEMA, VERSION_2, VERSION_3, VERSION_4];
+            version @ 0..=5 => {
+                let steps = [SCHEMA, VERSION_2, VERSION_3, VERSION_4, VERSION_5];
                 let missing = steps[version..].concat();
                 db.execute_batch(&format!("BEGIN; {missing} COMMIT;"))?;
             }
@@ -268,17 +283,31 @@ impl Store {
         Ok(())
     }
 
+    /// Refuses pictures of others, ones in a message, and large ones.
+    fn check_picture(&self, user: u32, file: &str) -> Result<()> {
+        let sql =
+            "SELECT 1 FROM files WHERE id = ? AND owner = ? AND message IS NULL AND size <= ?";
+        let key = params![file, user, MAX_AVATAR];
+        match self.db.prepare(sql)?.exists(key)? {
+            true => Ok(()),
+            false => Err("That picture cannot be used".into()),
+        }
+    }
+
+    pub fn set_icon(&self, user: u32, file: Option<&str>) -> Result<()> {
+        if let Some(file) = file {
+            self.check_picture(user, file)?;
+        }
+        let sql =
+            "UPDATE files SET time = 0 WHERE id = (SELECT value FROM settings WHERE key = 'icon')";
+        self.db.execute(sql, [])?;
+        self.set("icon", file.unwrap_or_default())?;
+        self.sweep_files()
+    }
+
     pub fn set_avatar(&self, user: u32, file: Option<&str>) -> Result<()> {
         if let Some(file) = file {
-            let sql =
-                "SELECT 1 FROM files WHERE id = ? AND owner = ? AND message IS NULL AND size <= ?";
-            if !self
-                .db
-                .prepare(sql)?
-                .exists(params![file, user, MAX_AVATAR])?
-            {
-                return Err("That picture cannot be used".into());
-            }
+            self.check_picture(user, file)?;
         }
         // time 0 lets the next sweep remove the old one.
         self.db.execute(
@@ -342,7 +371,7 @@ impl Store {
         let sql = format!("SELECT {USER}, password FROM users WHERE key = ?");
         Ok(self
             .db
-            .query_row(&sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(11)?)))
+            .query_row(&sql, [name.to_lowercase()], |r| Ok((user(r)?, r.get(12)?)))
             .optional()?)
     }
 
@@ -402,6 +431,28 @@ impl Store {
         Ok(())
     }
 
+    /// The owner becomes a moderator.
+    pub fn set_owner(&self, old: u32, new: u32) -> Result<()> {
+        let sql =
+            "UPDATE users SET role = CASE id WHEN ?1 THEN ?2 ELSE ?3 END WHERE id IN (?1, ?4)";
+        let roles = [new, Role::Owner as u32, Role::Moderator as u32, old];
+        self.db.execute(sql, roles)?;
+        Ok(())
+    }
+
+    /// Whoever leaves loses their roles, and the apps that are logged in.
+    pub fn set_gone(&self, id: u32, gone: bool) -> Result<()> {
+        if gone {
+            self.db.execute("DELETE FROM logins WHERE user = ?", [id])?;
+            let sql = "DELETE FROM user_badges WHERE user = ?";
+            self.db.execute(sql, [id])?;
+            self.set_role(id, Role::Member)?;
+        }
+        let sql = "UPDATE users SET gone = ? WHERE id = ?";
+        self.db.execute(sql, params![gone, id])?;
+        Ok(())
+    }
+
     pub fn set_banned(&self, id: u32, banned: bool) -> Result<()> {
         self.db.execute(
             "UPDATE users SET banned = ? WHERE id = ?",
@@ -456,7 +507,7 @@ impl Store {
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
         let mut query = self.db.prepare_cached(
-            "SELECT id, name, voice, topic, category, slow, people FROM rooms ORDER BY id",
+            "SELECT id, name, voice, topic, category, slow, people, roles FROM rooms ORDER BY id",
         )?;
         let room = |r: &Row| {
             Ok(Room {
@@ -467,6 +518,7 @@ impl Store {
                 category: r.get(4)?,
                 slow: r.get(5)?,
                 limit: r.get(6)?,
+                roles: numbers(&r.get::<_, String>(7)?),
             })
         };
         Ok(query
@@ -483,11 +535,12 @@ impl Store {
     }
 
     pub fn edit_room(&self, r: &Room) -> Result<()> {
-        let sql =
-            "UPDATE rooms SET name = ?, topic = ?, category = ?, slow = ?, people = ? WHERE id = ?";
+        let roles: Vec<_> = r.roles.iter().map(u32::to_string).collect();
+        let sql = "UPDATE rooms SET name = ?, topic = ?, category = ?, slow = ?, people = ?, roles = ? WHERE id = ?";
+        let (roles, limit) = (roles.join(","), r.limit);
         self.db.execute(
             sql,
-            params![r.name, r.topic, r.category, r.slow, r.limit, r.id],
+            params![r.name, r.topic, r.category, r.slow, limit, roles, r.id],
         )?;
         Ok(())
     }
@@ -538,6 +591,7 @@ impl Store {
         text: &str,
         reply: Option<u64>,
         file: Option<&str>,
+        poll: Option<&Poll>,
     ) -> Result<Stored> {
         // Quoting copies text, so only quote from the same conversation.
         if let Some(reply) = reply
@@ -560,6 +614,12 @@ impl Store {
                 return Err("That upload is gone, try again".into());
             }
         }
+        if let Some(poll) = poll {
+            let answers: Vec<_> = poll.answers.iter().map(|(text, _)| text).collect();
+            let answers = serde_json::to_string(&answers).expect("plain data serializes");
+            let sql = "INSERT INTO polls(message, answers, several, ends) VALUES (?, ?, ?, ?)";
+            tx.execute(sql, params![id, answers, poll.several, poll.ends])?;
+        }
         tx.commit()?;
         Ok(Stored {
             id,
@@ -569,10 +629,26 @@ impl Store {
         })
     }
 
-    /// Says in the first text room that somebody is new.
+    /// Votes, or takes the vote back. Unless there can be several, it replaces another one.
+    pub fn vote(&self, id: u64, answer: usize, user: u32, several: bool) -> Result<()> {
+        let key = params![id, answer, user];
+        let sql = "DELETE FROM votes WHERE message = ? AND answer = ? AND user = ?";
+        if self.db.execute(sql, key)? > 0 {
+            return Ok(());
+        }
+        if !several {
+            let sql = "DELETE FROM votes WHERE message = ? AND user = ?";
+            self.db.execute(sql, params![id, user])?;
+        }
+        let sql = "INSERT INTO votes(message, answer, user) VALUES (?, ?, ?)";
+        self.db.execute(sql, key)?;
+        Ok(())
+    }
+
+    /// Says in the first text room for everyone that somebody is new.
     pub fn add_joined(&self, user: u32) -> Result<Option<u64>> {
         let sql = "INSERT INTO messages(room, author, text, time, joined)
-            SELECT id, ?, 'joined the server', ?, 1 FROM rooms WHERE NOT voice ORDER BY id LIMIT 1 RETURNING id";
+            SELECT id, ?, 'joined the server', ?, 1 FROM rooms WHERE NOT voice AND roles = '' ORDER BY id LIMIT 1 RETURNING id";
         let id = self
             .db
             .query_row(sql, params![user, now()], |r| r.get(0))
@@ -581,7 +657,8 @@ impl Store {
     }
 
     pub fn edit_message(&self, id: u64, text: &str) -> Result<()> {
-        let sql = "UPDATE messages SET text = ?, edited = 1 WHERE id = ? AND NOT joined";
+        let sql = "UPDATE messages SET text = ?, edited = 1 WHERE id = ? AND NOT joined
+            AND id NOT IN (SELECT message FROM polls)";
         match self.db.execute(sql, params![text, id])? {
             0 => Err("That message cannot be edited".into()),
             _ => Ok(()),
@@ -657,13 +734,17 @@ impl Store {
     ) -> Result<Vec<Chat>> {
         let mut query = self.db.prepare_cached(&format!(
             "SELECT m.id, m.room, m.author, m.peer, m.text, m.time, m.edited, m.reply, o.author, substr(o.text, 1, 100),
-                f.id, f.name, f.size, m.pinned, m.joined
+                f.id, f.name, f.size, m.pinned, m.joined, p.answers, p.several, p.ends
             FROM messages m LEFT JOIN messages o ON o.id = m.reply LEFT JOIN files f ON f.message = m.id
+            LEFT JOIN polls p ON p.message = m.id
             WHERE {condition}"
         ))?;
         let mut reactions = self
             .db
             .prepare_cached("SELECT reaction, user FROM reactions WHERE message = ?")?;
+        let mut votes = self
+            .db
+            .prepare_cached("SELECT answer, user FROM votes WHERE message = ?")?;
         let mut rows = query.query(params)?;
         let mut chats = vec![];
         while let Some(r) = rows.next()? {
@@ -689,7 +770,10 @@ impl Store {
                 time: r.get(5)?,
                 edited: r.get(6)?,
                 pinned: r.get(13)?,
-                reply: r.get::<_, Option<u64>>(7)?.map(|_| Reply { original }),
+                reply: r.get::<_, Option<u64>>(7)?.map(|id| Reply {
+                    id: Some(id),
+                    original,
+                }),
                 file: file
                     .map(|id| {
                         Ok::<_, rusqlite::Error>(FileInfo {
@@ -702,7 +786,23 @@ impl Store {
                 reactions: Default::default(),
                 others: vec![],
                 joined: r.get(14)?,
+                poll: None,
             };
+            if let Some(answers) = r.get::<_, Option<String>>(15)? {
+                let answers: Vec<String> = serde_json::from_str(&answers).unwrap_or_default();
+                let mut answers: Vec<_> = answers.into_iter().map(|a| (a, vec![])).collect();
+                let mut found = votes.query([row.id])?;
+                while let Some(r) = found.next()? {
+                    if let Some((_, all)) = answers.get_mut(r.get::<_, usize>(0)?) {
+                        all.push(r.get(1)?);
+                    }
+                }
+                chat.poll = Some(Poll {
+                    answers,
+                    several: r.get(16)?,
+                    ends: r.get(17)?,
+                });
+            }
             let mut found = reactions.query([row.id])?;
             while let Some(r) = found.next()? {
                 let who = r.get(1)?;
@@ -774,7 +874,9 @@ impl Store {
             WHERE m.room IS NOT NULL AND m.author != ?1 AND m.id > COALESCE(r.last, 0) AND (
                 instr(lower(m.text), '@' || (SELECT key FROM users WHERE id = ?1)) > 0
                 OR instr(m.text, '@' || (SELECT name FROM users WHERE id = ?1)) > 0
-                OR instr(m.text, '@everyone') > 0 OR instr(m.text, '@here') > 0)
+                OR instr(m.text, '@everyone') > 0 OR instr(m.text, '@here') > 0
+                OR EXISTS (SELECT 1 FROM user_badges u JOIN badges b ON b.id = u.badge
+                    WHERE u.user = ?1 AND instr(lower(m.text), '@' || lower(b.name)) > 0))
             GROUP BY m.room",
         )?;
         Ok(query
@@ -797,11 +899,12 @@ impl Store {
         self.files.join(id)
     }
 
-    /// Where the file is, if it is a profile picture or `viewer` can read the message it belongs to.
-    pub fn file_for(&self, viewer: u32, id: &str) -> Result<PathBuf> {
-        let avatar = "SELECT 1 FROM users WHERE avatar = ?";
-        if self.db.prepare_cached(avatar)?.exists([id])? {
-            return Ok(self.path_of(id));
+    /// The message that the file belongs to, or `None` for the pictures of people and of the server.
+    pub fn message_of(&self, id: &str) -> Result<Option<u64>> {
+        let public = "SELECT 1 FROM users WHERE avatar = ?1
+            UNION SELECT 1 FROM settings WHERE key = 'icon' AND value = ?1";
+        if self.db.prepare_cached(public)?.exists([id])? {
+            return Ok(None);
         }
         let message = self
             .db
@@ -809,12 +912,7 @@ impl Store {
                 r.get::<_, Option<u64>>(0)
             })
             .optional()?;
-        let message = message.flatten().ok_or("That file is gone")?;
-        self.message(message)?
-            .place(viewer)
-            .ok_or("That file is gone")?;
-        // The id comes from the database here, so it cannot point outside the folder.
-        Ok(self.path_of(id))
+        Ok(Some(message.flatten().ok_or("That file is gone")?))
     }
 
     /// Deletes files whose message is gone, or that were uploaded over an hour ago and never sent.
@@ -822,7 +920,8 @@ impl Store {
         let old = now().saturating_sub(3_600_000);
         let mut query = self.db.prepare_cached(
             "SELECT id FROM files WHERE message IS NULL AND time < ?
-            AND id NOT IN (SELECT avatar FROM users WHERE avatar IS NOT NULL)",
+            AND id NOT IN (SELECT avatar FROM users WHERE avatar IS NOT NULL)
+            AND id NOT IN (SELECT value FROM settings WHERE key = 'icon')",
         )?;
         let ids = query
             .query_map([old], |r| r.get::<_, String>(0))?

@@ -1,6 +1,7 @@
-// Skipped: async UI framework, icon files, connections to several servers at once.
+// Skipped: async UI framework, icon files, a central place for accounts and friends.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
 mod audio;
 mod card;
 mod emoji;
@@ -13,25 +14,27 @@ mod screen;
 mod session;
 mod settings;
 mod sound;
+mod start;
 mod text;
 mod theme;
 mod update;
 #[cfg(target_os = "linux")]
 mod x11;
 
+use account::Account;
 use audio::Controls;
-use eframe::egui::{self, Align, Layout, Margin, RichText, vec2};
+use eframe::egui::{self, Align, Layout, Margin, RichText, TextureHandle, vec2};
 use files::Files;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use host::{Direct, Host, Tunnel};
 use net::{Event, Net};
 use serde::{Deserialize, Serialize};
-use session::{Env, Session, Want};
+use session::{Env, Quiet, Session, Want};
 use settings::Settings;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock, atomic::Ordering::Relaxed},
+    sync::{Arc, OnceLock, atomic::Ordering::Relaxed, mpsc},
     time::{Duration, Instant},
 };
 use voicespeak::*;
@@ -83,8 +86,16 @@ fn main() -> eframe::Result {
             if app.saved.settings.update {
                 app.look_for_update(&cc.egui_ctx);
             }
-            if let Some(last) = app.saved.last {
-                app.resume(last, &cc.egui_ctx);
+            // Those who come from a version without accounts have everything that the first start asks for.
+            if Account::exists(&app.data) || !app.saved.servers.is_empty() {
+                app.open_account(&cc.egui_ctx);
+            }
+            app.saved.last.take_if(|l| *l >= app.saved.servers.len());
+            for i in 0..app.saved.servers.len() {
+                app.connections.push(Connection::default());
+                // Up to version 0.5 the own server ran again only if it was open last.
+                app.saved.servers[i].hosting |= app.saved.last == Some(i);
+                app.connect(i, &cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -99,11 +110,16 @@ struct Known {
     /// Empty for the server that this app hosts, because its port changes.
     address: String,
     mine: bool,
+    /// The user wants the own server to run.
+    hosting: bool,
     name: String,
-    /// Logs in without the password, until logging out.
+    /// Logs in without the password.
     login: Option<String>,
+    /// What the password there is made from, see `account.rs`. Missing where the user chose one.
+    identity: Option<String>,
     /// Of the people and shared screens that the user has adjusted.
     volumes: HashMap<audio::Source, f32>,
+    quiet: Quiet,
 }
 
 /// Kept between runs. Passwords are left out because this file is plain text.
@@ -111,18 +127,23 @@ struct Known {
 #[serde(default)]
 struct Saved {
     servers: Vec<Known>,
-    /// The server that was open last, unless the user left it.
+    /// The server that is on screen.
     last: Option<usize>,
+    /// The user's name, their words about themselves, and the color of their profile. New servers get all of it.
     name: String,
+    bio: String,
+    color: u32,
     settings: Settings,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Mode {
-    #[default]
-    Join,
-    LogIn,
-    Host,
+/// The connection to a server in the list.
+#[derive(Default)]
+struct Connection {
+    net: Option<Net>,
+    session: Option<Session>,
+    /// When to connect again after losing it.
+    retry: Option<Instant>,
+    error: String,
 }
 
 #[derive(Default)]
@@ -130,20 +151,24 @@ struct App {
     saved: Saved,
     exe: PathBuf,
     data: PathBuf,
-    mode: Mode,
-    link: String,
-    password: String,
-    error: String,
+    /// Missing until the first start is done.
+    account: Option<Account>,
+    face: Option<TextureHandle>,
+    start: start::Form,
+    /// A chosen picture, and a name if one came with it.
+    faces: Option<mpsc::Receiver<start::Face>>,
     controls: Arc<Controls>,
     host: Option<Host>,
-    net: Option<Net>,
-    /// The server that `net` belongs to.
-    server: Option<Known>,
-    session: Option<Session>,
-    /// When to connect to `saved.last` again after losing it.
-    retry: Option<Instant>,
+    /// One for each of `saved.servers`.
+    connections: Vec<Connection>,
+    /// A server that is not in the list yet.
+    joining: Option<(Known, Net)>,
+    /// What the servers know of the microphone: whether it is off, and the speakers too.
+    mic: (bool, bool),
     settings: Option<settings::Window>,
     inviting: bool,
+    /// The server that gets a new address, and what is typed for it.
+    moving: Option<(usize, String)>,
     copied: Option<Instant>,
     /// The version that runs after a restart.
     updated: Arc<OnceLock<String>>,
@@ -155,35 +180,33 @@ struct App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.receive(ui.ctx());
-        if self.retry.is_some_and(|at| at <= Instant::now()) {
-            self.retry = None;
-            if let Some(last) = self.saved.last {
-                self.resume(last, ui.ctx());
-            }
+        let ctx = ui.ctx().clone();
+        self.receive(&ctx);
+        self.receive_face(&ctx);
+        self.update_window(&ctx);
+        if self.account.is_none() {
+            return self.first_start(ui);
         }
+        self.keep_calls(&ctx);
         self.rail(ui);
-        match (&self.net, &mut self.session) {
-            (Some(net), Some(session)) => {
-                let env = Env {
-                    net,
-                    settings: &self.saved.settings,
-                    controls: &self.controls,
-                    mine: self.server.as_ref().is_some_and(|s| s.mine),
-                };
-                session.ui(ui, &env);
-                for want in std::mem::take(&mut session.wants) {
-                    self.fulfil(want);
-                }
-            }
-            _ => self.login(ui),
+        match self.saved.last {
+            Some(i) if self.connections[i].session.is_some() => self.show_session(ui, i),
+            Some(i) => self.offline(ui, i),
+            None => self.home(ui),
         }
-        self.settings_window(ui.ctx());
-        self.invite_window(ui.ctx());
-        self.update_window(ui.ctx());
-        self.push_to_talk(ui.ctx());
-        if let Some(session) = &mut self.session {
-            session.toast(ui.ctx());
+        // Backwards, because leaving a server takes it off the list.
+        for i in (0..self.connections.len()).rev() {
+            let session = self.connections[i].session.as_mut();
+            for want in session.map_or(vec![], |s| std::mem::take(&mut s.wants)) {
+                self.fulfil(i, want, &ctx);
+            }
+        }
+        self.settings_window(&ctx);
+        self.invite_window(&ctx);
+        self.moving_window(&ctx);
+        self.push_to_talk(&ctx);
+        if let Some(session) = self.session() {
+            session.toast(&ctx);
         }
     }
 
@@ -219,173 +242,307 @@ impl App {
         });
     }
 
-    fn connect(&mut self, server: Known, enter: &ClientMsg, ctx: &egui::Context) {
-        let address = match &self.host {
-            Some(host) if server.mine => host.address.clone(),
-            _ => server.address.clone(),
-        };
-        self.server = Some(server);
-        self.net = Some(Net::connect(address, enter, ctx.clone()));
+    /// The one on screen.
+    fn session(&mut self) -> Option<&mut Session> {
+        self.connections[self.saved.last?].session.as_mut()
     }
 
-    fn start_host(&mut self, ctx: &egui::Context) -> bool {
+    /// The server that the user talks on. There is one at most.
+    fn call(&self) -> Option<usize> {
+        let in_call = |c: &Connection| c.session.as_ref().is_some_and(Session::in_call);
+        self.connections.iter().position(in_call)
+    }
+
+    fn send_all(&self, msg: &ClientMsg) {
+        let connected = self.connections.iter().filter(|c| c.session.is_some());
+        connected
+            .filter_map(|c| c.net.as_ref())
+            .for_each(|n| n.send(msg));
+    }
+
+    fn start_host(&mut self, ctx: &egui::Context) -> Result<&Host, String> {
         if self.host.is_none() {
             let ctx = ctx.clone();
-            match Host::start(&self.data.join("server"), move || ctx.request_repaint()) {
-                Ok(host) => self.host = Some(host),
-                Err(e) => self.error = e.to_string(),
-            }
+            let host = Host::start(&self.data.join("server"), move || ctx.request_repaint());
+            self.host = Some(host.map_err(|e| e.to_string())?);
         }
-        self.host.is_some()
+        Ok(self.host.as_ref().expect("it was just started"))
     }
 
-    /// Goes to a server from the list, without a password if possible.
-    fn resume(&mut self, index: usize, ctx: &egui::Context) {
-        self.disconnect();
-        let Some(server) = self.saved.servers.get(index).cloned() else {
-            self.saved.last = None;
-            return;
+    /// Where the server is right now. Starts it if it is the own one.
+    fn address_of(&mut self, server: &Known, ctx: &egui::Context) -> Result<String, String> {
+        match server.mine {
+            true => self.start_host(ctx).map(|h| h.address.clone()),
+            false => Ok(server.address.clone()),
+        }
+    }
+
+    /// Connects to a server from the list, unless it takes a password that only the user knows.
+    fn connect(&mut self, i: usize, ctx: &egui::Context) {
+        let server = &self.saved.servers[i];
+        let enter = match (&server.login, &server.identity, &self.account) {
+            (Some(token), ..) => Some(ClientMsg::Resume {
+                token: token.clone(),
+            }),
+            (None, Some(identity), Some(account)) => Some(ClientMsg::Login {
+                name: server.name.clone(),
+                password: account.password(identity),
+            }),
+            _ => None,
         };
-        self.saved.last = Some(index);
-        self.saved.name = server.name.clone();
-        self.mode = if server.mine { Mode::Host } else { Mode::LogIn };
-        self.link = server.address.clone();
-        if server.mine && !self.start_host(ctx) {
+        self.enter(i, enter, ctx);
+    }
+
+    fn enter(&mut self, i: usize, enter: Option<ClientMsg>, ctx: &egui::Context) {
+        self.connections[i] = Connection::default();
+        let server = self.saved.servers[i].clone();
+        if server.mine && !server.hosting {
             return;
         }
-        if let Some(token) = server.login.clone() {
-            self.connect(server, &ClientMsg::Resume { token }, ctx);
+        match (self.address_of(&server, ctx), enter) {
+            (Ok(address), Some(enter)) => {
+                self.connections[i].net = Some(Net::connect(address, &enter, ctx.clone()));
+            }
+            (Ok(_), None) => {}
+            (Err(e), _) => self.connections[i].error = e,
         }
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
-        while let Some(event) = self.net.as_ref().and_then(|n| n.events.try_recv().ok()) {
-            match (event, &mut self.session, &self.net) {
-                (
-                    Event::Msg(ServerMsg::Welcome {
-                        id,
-                        token,
-                        login,
-                        server,
-                        rooms,
-                        dms,
-                        unread,
-                        mentions,
-                    }),
-                    _,
-                    Some(net),
-                ) => {
-                    self.error.clear();
-                    self.password.clear();
-                    let mut known = self.server.take().unwrap_or_default();
-                    if let Some(host) = self.host.as_mut().filter(|_| known.mine) {
-                        host.empty = false;
-                    }
-                    known.title = server.name.clone();
-                    known.login = login.or(known.login);
-                    let url = net.url.get().cloned().unwrap_or_default();
-                    let files = Files::new(
-                        &known.address,
-                        &url,
-                        token,
-                        net.out.clone(),
-                        net.events_tx.clone(),
-                        ctx.clone(),
-                    );
-                    let session = Session::new(id, server, files, rooms, dms, unread, mentions);
-                    session.send_mic(&Env {
-                        net,
-                        settings: &self.saved.settings,
-                        controls: &self.controls,
-                        mine: known.mine,
-                    });
-                    self.session = Some(session);
-                    let same = |k: &Known| k.mine == known.mine && k.address == known.address;
-                    let index = self.saved.servers.iter().position(same);
-                    let index = index.unwrap_or(self.saved.servers.len());
-                    match self.saved.servers.get_mut(index) {
-                        Some(old) => {
-                            known.volumes = std::mem::take(&mut old.volumes);
-                            *old = known.clone();
-                        }
-                        None => self.saved.servers.push(known.clone()),
-                    }
-                    for (source, volume) in &known.volumes {
-                        net.mixer.set_volume(*source, *volume);
-                    }
-                    self.saved.last = Some(index);
-                    self.server = Some(known);
+        while let Some(event) = self
+            .joining
+            .as_ref()
+            .and_then(|(_, net)| net.events.try_recv().ok())
+        {
+            match event {
+                Event::Msg(msg @ ServerMsg::Welcome { .. }) => {
+                    let (known, net) = self.joining.take().expect("it sent this");
+                    let i = self.add(known, net);
+                    self.event(i, Event::Msg(msg), ctx);
+                    self.introduce(i);
                 }
-                (Event::Msg(ServerMsg::Error(text)), ..) => {
-                    // A refusal does not go away by trying again.
-                    if let Some(server) =
-                        self.saved.last.and_then(|i| self.saved.servers.get_mut(i))
-                        && self.session.is_none()
-                    {
-                        server.login = None;
+                Event::Msg(ServerMsg::Error(text)) => self.start.error = text,
+                Event::Closed(text) => {
+                    self.joining = None;
+                    if self.start.error.is_empty() {
+                        self.start.error = text;
                     }
-                    self.error = text;
-                }
-                (Event::Msg(msg), Some(s), _) => {
-                    let from_others = matches!(&msg, ServerMsg::Chat(c) if c.author != s.me);
-                    let flash = self.saved.settings.flash && !s.quiet();
-                    if from_others && flash && !ctx.input(|i| i.focused) {
-                        let attention = egui::UserAttentionType::Informational;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                            attention,
-                        ));
-                    }
-                    if let (ServerMsg::Server(server), Some(i)) = (&msg, self.saved.last)
-                        && let Some(known) = self.saved.servers.get_mut(i)
-                    {
-                        known.title = server.name.clone();
-                    }
-                    let sound = s.sound_for(&msg, ctx.input(|i| i.focused));
-                    s.receive(msg);
-                    if let Some(notes) = sound {
-                        self.chime(notes);
-                    }
-                }
-                (Event::ShareFailed(text), Some(s), Some(net)) => {
-                    s.stop_share(net);
-                    s.notice(text);
-                }
-                (Event::Notice(text), Some(s), _) => s.notice(text),
-                (Event::Picked(path), Some(s), _) => {
-                    s.attach(path);
-                    ctx.memory_mut(|m| m.request_focus("draft".into()));
-                }
-                (Event::PickedAvatar(path), Some(s), _) => s.files.set_avatar(path),
-                (Event::Closed(text), ..) => {
-                    // Without a refusal the connection was lost, or the server is not up yet.
-                    let known = self.server.as_ref().is_some_and(|s| s.login.is_some());
-                    if self.error.is_empty() && known {
-                        self.retry = Some(Instant::now() + RETRY);
-                        ctx.request_repaint_after(RETRY);
-                    }
-                    if self.error.is_empty() {
-                        self.error = text;
-                    }
-                    self.session = None;
-                    self.net = None;
-                    self.settings = None;
-                    self.inviting = false;
                 }
                 _ => {}
             }
         }
+        for i in 0..self.connections.len() {
+            while let Some(event) = self.connections[i]
+                .net
+                .as_ref()
+                .and_then(|n| n.events.try_recv().ok())
+            {
+                self.event(i, event, ctx);
+            }
+            let retry = self.connections[i].retry;
+            if retry.is_some_and(|at| at <= Instant::now()) {
+                self.connect(i, ctx);
+            }
+        }
     }
 
-    fn fulfil(&mut self, want: Want) {
-        match want {
-            Want::Settings => {
-                self.settings = Some(settings::Window::new(
-                    &self.saved.name,
-                    self.session.as_ref().and_then(Session::me),
-                    self.saved.settings.screen,
-                ))
+    /// Puts a server that let the user in into the list, or finds it there, and shows it.
+    fn add(&mut self, known: Known, net: Net) -> usize {
+        let same = |k: &Known| {
+            k.mine == known.mine && link::identity(&k.address) == link::identity(&known.address)
+        };
+        let i = match self.saved.servers.iter().position(same) {
+            Some(i) => {
+                let old = &mut self.saved.servers[i];
+                (old.name, old.address) = (known.name, known.address);
+                (old.identity, old.hosting) = (known.identity, known.hosting);
+                i
             }
-            Want::Rename(name) => self.rename(name),
+            None => {
+                self.saved.servers.push(known);
+                self.connections.push(Connection::default());
+                self.connections.len() - 1
+            }
+        };
+        self.connections[i] = Connection {
+            net: Some(net),
+            ..Default::default()
+        };
+        self.start = start::Form::default();
+        self.saved.last = Some(i);
+        i
+    }
+
+    /// Gives a server that the user came to with their account their picture and profile.
+    fn introduce(&self, i: usize) {
+        let (known, c) = (&self.saved.servers[i], &self.connections[i]);
+        let (Some(net), Some(session), Some(_)) = (&c.net, &c.session, &known.identity) else {
+            return;
+        };
+        if let Ok(picture) = std::fs::read(account::picture_file(&self.data)) {
+            session
+                .files
+                .set_picture(picture, |file| ClientMsg::SetAvatar { file });
+        }
+        if !self.saved.bio.is_empty() || self.saved.color != 0 {
+            let (bio, color) = (self.saved.bio.clone(), self.saved.color);
+            net.send(&ClientMsg::SetProfile { bio, color });
+        }
+    }
+
+    fn event(&mut self, i: usize, event: Event, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        let seen = focused && self.saved.last == Some(i);
+        let (known, c) = (&mut self.saved.servers[i], &mut self.connections[i]);
+        match (event, &mut c.session, &c.net) {
+            (
+                Event::Msg(ServerMsg::Welcome {
+                    id,
+                    token,
+                    login,
+                    server,
+                    rooms,
+                    dms,
+                    unread,
+                    mentions,
+                }),
+                _,
+                Some(net),
+            ) => {
+                if let Some(host) = self.host.as_mut().filter(|_| known.mine) {
+                    host.empty = false;
+                }
+                known.title = server.name.clone();
+                known.login = login.or(known.login.take());
+                let url = net.url.get().cloned().unwrap_or_default();
+                let files = Files::new(
+                    &known.address,
+                    &url,
+                    token,
+                    net.out.clone(),
+                    net.events_tx.clone(),
+                    ctx.clone(),
+                );
+                let mut session = Session::new(id, server, files, rooms, dms, unread, mentions);
+                session.quiet = known.quiet.clone();
+                let (muted, deaf) = self.mic;
+                net.send(&ClientMsg::Mic { muted, deaf });
+                for (source, volume) in &known.volumes {
+                    net.mixer.set_volume(*source, *volume);
+                }
+                c.session = Some(session);
+                c.error.clear();
+            }
+            (Event::Msg(ServerMsg::Error(text)), session, _) => {
+                // An old login does not get better by trying again, but the account may still be good.
+                let old = session.is_none() && known.login.take().is_some();
+                match old && known.identity.is_some() {
+                    true => c.retry = Some(Instant::now()),
+                    false => c.error = text,
+                }
+            }
+            (Event::Msg(msg), Some(s), _) => {
+                let sound = s.sound_for(&msg, seen);
+                if sound.is_some() && self.saved.settings.flash && !focused {
+                    let attention = egui::UserAttentionType::Informational;
+                    let attention = egui::ViewportCommand::RequestUserAttention(attention);
+                    ctx.send_viewport_cmd(attention);
+                }
+                if let ServerMsg::Server(server) = &msg {
+                    known.title = server.name.clone();
+                }
+                s.receive(msg);
+                // It may have been changed on another computer, and logging in takes the right one.
+                if let Some(me) = s.me().filter(|me| me.name != known.name) {
+                    known.name = me.name.clone();
+                }
+                if let Some(notes) = sound {
+                    self.chime(notes);
+                }
+            }
+            (Event::ShareFailed(text), Some(s), Some(net)) => {
+                s.stop_share(net);
+                s.notice(text);
+            }
+            (Event::Notice(text), Some(s), _) => s.notice(text),
+            (Event::Picked(path), Some(s), _) => {
+                s.attach(path);
+                ctx.memory_mut(|m| m.request_focus("draft".into()));
+            }
+            (Event::Closed(text), ..) => {
+                // Without a refusal the connection was lost, or the server is not up yet.
+                if c.error.is_empty() {
+                    c.error = text;
+                    c.retry.get_or_insert(Instant::now() + RETRY);
+                    ctx.request_repaint_after(RETRY);
+                }
+                (c.session, c.net) = (None, None);
+                if self.saved.last == Some(i) {
+                    (self.settings, self.inviting) = (None, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What goes on for calls and the microphone, whichever server is on screen.
+    fn keep_calls(&mut self, ctx: &egui::Context) {
+        let open = self.saved.last;
+        // Calls start only on the server that is on screen, so another one is the older one.
+        let is_new = open.is_some_and(|i| {
+            let session = self.connections[i].session.as_ref();
+            session.is_some_and(Session::in_call)
+        });
+        for (i, c) in self.connections.iter_mut().enumerate() {
+            let (Some(net), Some(session)) = (&c.net, &mut c.session) else {
+                continue;
+            };
+            if !session.in_call() {
+                continue;
+            }
+            if is_new && open != Some(i) {
+                session.leave_voice(net);
+                continue;
+            }
+            session.check_audio(net, &self.saved.settings, &self.controls);
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let mic = (self.controls.off(), self.controls.deaf.load(Relaxed));
+        if mic != self.mic {
+            self.mic = mic;
+            let (muted, deaf) = mic;
+            self.send_all(&ClientMsg::Mic { muted, deaf });
+        }
+    }
+
+    fn show_session(&mut self, ui: &mut egui::Ui, i: usize) {
+        let call = self.call().filter(|call| *call != i);
+        let elsewhere = call.map(|call| {
+            let session = self.connections[call].session.as_ref();
+            let place = session.map(Session::call_name).unwrap_or_default();
+            (self.saved.servers[call].title.clone(), place)
+        });
+        let c = &mut self.connections[i];
+        let (Some(net), Some(session)) = (&c.net, &mut c.session) else {
+            return;
+        };
+        let env = Env {
+            net,
+            settings: &self.saved.settings,
+            controls: &self.controls,
+            mine: self.saved.servers[i].mine,
+            elsewhere,
+        };
+        session.ui(ui, &env);
+        if session.quiet != self.saved.servers[i].quiet {
+            self.saved.servers[i].quiet = session.quiet.clone();
+        }
+    }
+
+    fn fulfil(&mut self, i: usize, want: Want, ctx: &egui::Context) {
+        match want {
+            Want::Settings => self.open_settings(),
+            Want::Everywhere(msg) => self.send_all(&msg),
             Want::Chime(notes) => self.chime(notes),
             Want::Invite => self.inviting = true,
             Want::Quality(quality) => {
@@ -393,27 +550,43 @@ impl App {
                 card::WANTED.store(quality.card, Relaxed);
             }
             Want::Volume(source, volume) => {
-                if let Some(net) = &self.net {
+                if let Some(net) = &self.connections[i].net {
                     net.mixer.set_volume(source, volume);
                 }
-                let last = self.saved.last;
-                if let Some(known) = last.and_then(|i| self.saved.servers.get_mut(i)) {
-                    known.volumes.insert(source, volume);
-                }
+                self.saved.servers[i].volumes.insert(source, volume);
             }
             Want::StopHosting => self.stop_hosting(),
-            Want::LogOut => self.log_out(),
+            Want::Leave => {
+                if let Some(net) = &self.connections[i].net {
+                    net.send(&ClientMsg::Leave);
+                }
+                self.forget(i);
+            }
+            Want::HangUp | Want::SeeCall => {
+                let Some(call) = self.call() else { return };
+                let c = &mut self.connections[call];
+                if let (Want::HangUp, Some(net), Some(session)) = (&want, &c.net, &mut c.session) {
+                    session.leave_voice(net);
+                } else if let Some(session) = &mut c.session {
+                    session.see_call();
+                    self.show(call);
+                }
+                ctx.request_repaint();
+            }
         }
     }
 
-    fn rename(&mut self, name: String) {
-        self.saved.name = name.clone();
-        if let Some(known) = self.saved.last.and_then(|i| self.saved.servers.get_mut(i)) {
-            known.name = name.clone();
-        }
-        if let Some(net) = &self.net {
-            net.send(&ClientMsg::Rename { name });
-        }
+    fn open_settings(&mut self) {
+        let password = self.saved.last.is_some_and(|i| {
+            self.connections[i].session.is_some() && self.saved.servers[i].identity.is_none()
+        });
+        let me = self.session().and_then(|s| s.me().cloned());
+        self.settings = Some(settings::Window::new(
+            &self.saved,
+            me.as_ref(),
+            self.account.as_ref().map(Account::code).unwrap_or_default(),
+            password,
+        ));
     }
 
     fn chime(&self, notes: &'static [f32]) {
@@ -424,39 +597,43 @@ impl App {
     }
 
     fn stop_hosting(&mut self) {
-        if self.server.as_ref().is_some_and(|s| s.mine) {
-            self.disconnect();
-            self.saved.last = None;
-            self.mode = Mode::Host;
+        if let Some(i) = self.saved.servers.iter().position(|s| s.mine) {
+            self.saved.servers[i].hosting = false;
+            self.connections[i] = Connection::default();
         }
         self.inviting = false;
         self.host = None;
     }
 
-    fn log_out(&mut self) {
-        if let Some(server) = self.saved.last.and_then(|i| self.saved.servers.get_mut(i))
-            && let (Some(token), Some(net)) = (server.login.take(), &self.net)
+    /// Takes a server off the list, and makes the login on this computer useless.
+    fn forget(&mut self, i: usize) {
+        if let (Some(net), Some(token)) =
+            (&self.connections[i].net, self.saved.servers[i].login.take())
         {
             net.send(&ClientMsg::LogOut { token });
         }
-        self.saved.last = None;
-        self.disconnect();
+        if self.saved.servers[i].mine {
+            self.stop_hosting();
+        }
+        self.saved.servers.remove(i);
+        self.connections.remove(i);
+        self.moving = None;
+        self.saved.last.take_if(|last| *last == i);
+        self.saved.last = self.saved.last.map(|l| if l > i { l - 1 } else { l });
+        (self.settings, self.inviting) = (None, false);
     }
 
-    fn disconnect(&mut self) {
-        self.session = None;
-        self.net = None;
-        self.server = None;
-        self.settings = None;
-        self.inviting = false;
-        self.retry = None;
-        self.error.clear();
+    /// Puts a server on the screen.
+    fn show(&mut self, i: usize) {
+        self.start = start::Form::default();
+        self.saved.last = Some(i);
+        (self.settings, self.inviting) = (None, false);
     }
 
     fn push_to_talk(&mut self, ctx: &egui::Context) {
         let settings = &self.saved.settings;
-        let in_call = self.session.as_ref().is_some_and(|s| s.in_call());
-        let wanted = (in_call && settings.push_to_talk)
+        let call = self.call();
+        let wanted = (call.is_some() && settings.push_to_talk)
             .then(|| settings.talk_key.parse().ok())
             .flatten();
         if wanted != self.talk_key
@@ -466,7 +643,8 @@ impl App {
                 let _ = hotkeys.unregister(old);
             }
             self.controls.talk_global.store(false, Relaxed);
-            if let (Some(new), Some(session)) = (wanted, &mut self.session)
+            if let (Some(new), Some(call)) = (wanted, call)
+                && let Some(session) = &mut self.connections[call].session
                 && hotkeys.register(new).is_err()
             {
                 session.notice(
@@ -482,121 +660,183 @@ impl App {
 
     /// The list of servers along the left edge.
     fn rail(&mut self, ui: &mut egui::Ui) {
-        if self.saved.servers.is_empty() {
-            return;
-        }
         let frame = egui::Frame::new()
             .fill(ui.visuals().panel_fill)
             .inner_margin(Margin::symmetric(12, 12));
-        let (mut open, mut remove, mut add) = (None, None, false);
-        let current = self
-            .saved
-            .last
-            .filter(|_| self.net.is_some() || self.retry.is_some());
-        egui::Panel::left("rail")
+        let (mut open, mut remove, mut moving, mut add) = (None, None, None, false);
+        let call = self.call();
+        let rail = egui::Panel::left("rail")
             .frame(frame)
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(72.0)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                for (i, server) in self.saved.servers.iter().enumerate() {
-                    let here = current == Some(i);
-                    let hint = if server.mine && self.host.is_some() {
-                        format!("{} (you are hosting)", server.title)
-                    } else {
-                        server.title.clone()
-                    };
-                    let button = theme::server(ui, &server.title, &hint, here);
-                    if server.mine && self.host.is_some() {
-                        let dot = button.rect.right_bottom() - vec2(5.0, 5.0);
-                        ui.painter()
-                            .circle_filled(dot, 7.0, ui.visuals().panel_fill);
-                        ui.painter().circle_filled(dot, 5.0, theme::live(ui));
-                    }
-                    if button.clicked() && !here {
-                        open = Some(i);
-                    }
-                    button.context_menu(|ui| {
-                        if ui.button("Remove from this list").clicked() {
-                            remove = Some(i);
+            .exact_size(72.0);
+        rail.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for (i, server) in self.saved.servers.iter_mut().enumerate() {
+                let here = self.saved.last == Some(i);
+                let session = &mut self.connections[i].session;
+                let hosting = server.mine && self.host.is_some();
+                let mut hint = server.title.clone();
+                if hosting {
+                    hint += " (you are hosting)";
+                }
+                if session.is_none() {
+                    hint += " (not connected)";
+                }
+                let (icon, unread) = match session {
+                    Some(s) => (s.icon(), s.waiting()),
+                    None => (None, (false, 0)),
+                };
+                let button = ui
+                    .scope(|ui| {
+                        if session.is_none() {
+                            ui.set_opacity(0.5);
+                        }
+                        theme::server(ui, &server.title, &hint, here, icon, unread)
+                    })
+                    .inner;
+                let mark = if hosting { Some("") } else { None };
+                let mark = if call == Some(i) { Some("🔊") } else { mark };
+                if let Some(mark) = mark {
+                    let dot = button.rect.right_top() + vec2(-5.0, 5.0);
+                    let painter = ui.painter();
+                    let size = if mark.is_empty() { 5.0 } else { 8.0 };
+                    painter.circle_filled(dot, size + 2.0, ui.visuals().panel_fill);
+                    painter.circle_filled(dot, size, theme::live(ui));
+                    let font = egui::FontId::proportional(9.0);
+                    let color = ui.visuals().panel_fill;
+                    painter.text(dot, egui::Align2::CENTER_CENTER, mark, font, color);
+                }
+                if button.clicked() && !here {
+                    open = Some(i);
+                }
+                button.context_menu(|ui| {
+                    if let Some(session) = session {
+                        let label = match session.quiet.all {
+                            true => "Unmute server",
+                            false => "Mute server",
+                        };
+                        if ui.button(label).clicked() {
+                            session.quiet.all = !session.quiet.all;
+                            server.quiet = session.quiet.clone();
                             ui.close();
                         }
-                    });
-                }
-                let green = Some(theme::live(ui));
-                add = theme::icon(ui, "+", "Join or host another server", green, 48.0).clicked();
-            });
+                    }
+                    if !server.mine && ui.button("It has a new link").clicked() {
+                        moving = Some(i);
+                        ui.close();
+                    }
+                    if ui.button("Remove from this list").clicked() {
+                        remove = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+            let green = Some(theme::live(ui));
+            add = theme::icon(ui, "+", "Join or host a server", green, 48.0).clicked();
+        });
         if add {
-            self.disconnect();
+            self.start = start::Form::default();
             self.saved.last = None;
-            self.link.clear();
-            self.mode = Mode::Join;
+            (self.settings, self.inviting) = (None, false);
         }
-        if let Some(i) = remove {
-            if self.saved.servers[i].mine {
-                self.stop_hosting();
-            }
-            if self.saved.last == Some(i) {
-                self.log_out();
-            }
-            self.saved.servers.remove(i);
-            self.saved.last = self.saved.last.map(|l| if l > i { l - 1 } else { l });
+        if let Some(i) = moving {
+            self.moving = Some((i, String::new()));
         }
         if let Some(i) = open {
-            self.resume(i, ui.ctx());
+            self.show(i);
+        }
+        if let Some(i) = remove {
+            self.forget(i);
+        }
+    }
+
+    /// Servers behind a tunnel, or whose address was typed in, cannot be recognized when it changes.
+    fn moving_window(&mut self, ctx: &egui::Context) {
+        let Some((i, mut link)) = self.moving.take() else {
+            return;
+        };
+        let title = &self.saved.servers[i].title;
+        let modal = egui::Modal::new("moving".into()).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(theme::bold(format!("New link for {title}")).size(20.0));
+            ui.label("Your account there stays the same. Use only a link from somebody you trust, because whoever made it gets into that account.");
+            let edit = egui::TextEdit::singleline(&mut link)
+                .hint_text("Invite link")
+                .desired_width(f32::INFINITY);
+            ui.add(edit.margin(Margin::symmetric(12, 9)));
+            ui.horizontal(|ui| {
+                let save = theme::primary(ui, "Connect");
+                let save = ui.add_enabled(!link.trim().is_empty(), save).clicked();
+                (save, ui.button("Cancel").clicked())
+            })
+            .inner
+        });
+        let (save, cancel) = modal.inner;
+        if save {
+            self.saved.servers[i].address = link::split(&link).0;
+            self.connect(i, ctx);
+            self.show(i);
+        } else if !cancel && !modal.should_close() {
+            self.moving = Some((i, link));
         }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
-        let (Some(window), Some(net), Some(session)) =
-            (&mut self.settings, &self.net, &mut self.session)
-        else {
+        let Some(mut window) = self.settings.take() else {
             return;
         };
         let before = self.saved.settings.clone();
-        let in_call = session.in_call();
-        let outcome = window.ui(ctx, &mut self.saved.settings, &self.controls, in_call);
+        let call = self.call();
+        let face = self.face.clone();
+        let settings = &mut self.saved.settings;
+        let outcome = window.ui(ctx, settings, &self.controls, call.is_some(), face);
         let now = &self.saved.settings;
         if *now != before {
             now.apply(ctx, &self.controls);
         }
-        let env = Env {
-            net,
-            settings: now,
-            controls: &self.controls,
-            mine: false,
-        };
-        if in_call && (&now.mic, &now.speakers) != (&before.mic, &before.speakers) {
-            session.reopen_audio(&env);
+        if let Some(c) = call.map(|i| &mut self.connections[i])
+            && let (Some(net), Some(session)) = (&c.net, &mut c.session)
+        {
+            if (&now.mic, &now.speakers) != (&before.mic, &before.speakers) {
+                session.reopen_audio(net, now, &self.controls);
+            }
+            // A slider changes many times a second, so wait until it is let go.
+            if now.screen != window.screen && !ctx.egui_is_using_pointer() {
+                window.screen = now.screen;
+                session.restart_share(net, ctx, now.screen);
+            }
         }
-        // A slider changes many times a second, so wait until it is let go.
-        if now.screen != window.screen && !ctx.egui_is_using_pointer() {
-            window.screen = now.screen;
-            session.restart_share(&env, ctx);
-        }
-        if let Some([old, new]) = outcome.change_password {
+        if let Some([old, new]) = outcome.change_password
+            && let Some(net) = self
+                .saved
+                .last
+                .and_then(|i| self.connections[i].net.as_ref())
+        {
             net.send(&ClientMsg::ChangePassword { old, new });
         }
+        if let Some(name) = outcome.rename {
+            self.saved.name = name.clone();
+            self.send_all(&ClientMsg::Rename { name });
+        }
         if let Some(text) = outcome.status {
-            net.send(&ClientMsg::SetStatus { text });
+            self.send_all(&ClientMsg::SetStatus { text });
         }
         if let Some((bio, color)) = outcome.profile {
-            net.send(&ClientMsg::SetProfile { bio, color });
+            (self.saved.bio, self.saved.color) = (bio.clone(), color);
+            self.send_all(&ClientMsg::SetProfile { bio, color });
         }
         match outcome.picture {
-            Some(true) => session.files.pick_avatar(),
-            Some(false) => net.send(&ClientMsg::SetAvatar { file: None }),
+            Some(true) => self.choose_face(ctx),
+            Some(false) => {
+                self.face = None;
+                let _ = std::fs::remove_file(account::picture_file(&self.data));
+                self.send_all(&ClientMsg::SetAvatar { file: None });
+            }
             None => {}
         }
-        if outcome.close {
-            self.settings = None;
-        }
-        if let Some(name) = outcome.rename {
-            self.rename(name);
-        }
-        if outcome.log_out {
-            self.log_out();
+        if !outcome.close {
+            self.settings = Some(window);
         }
     }
 
@@ -618,7 +858,7 @@ impl App {
                             self.host = None;
                             match update::restart(&self.exe) {
                                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                Err(e) => self.error = e.to_string(),
+                                Err(e) => self.start.error = e.to_string(),
                             }
                         }
                         self.hide_update |= ui.button("Later").clicked();
@@ -628,9 +868,11 @@ impl App {
     }
 
     fn invite_window(&mut self, ctx: &egui::Context) {
-        let (true, Some(session), Some(net), Some(server)) =
-            (self.inviting, &self.session, &self.net, &self.server)
-        else {
+        let Some(i) = self.saved.last.filter(|_| self.inviting) else {
+            return;
+        };
+        let (server, c) = (&self.saved.servers[i], &self.connections[i]);
+        let (Some(session), Some(net)) = (&c.session, &c.net) else {
             return;
         };
         let host = self.host.as_ref().filter(|_| server.mine);
@@ -642,7 +884,7 @@ impl App {
         let modal = egui::Modal::new("invite".into()).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(theme::bold("Invite friends").size(20.0));
-            ui.label("Send this link. They paste it into Voicespeak and pick a name.");
+            ui.label("Send this link. They paste it into Voicespeak, and are in.");
             if let Some(address) = address {
                 let link = format!("{address}/{}", session.server.invite);
                 let mut shown = link.as_str();
@@ -698,157 +940,6 @@ impl App {
         if stop {
             self.stop_hosting();
         }
-    }
-
-    fn login(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() - 500.0).max(0.0) / 2.0);
-                theme::card(ui, 32).show(ui, |ui| {
-                    ui.set_width(360.0);
-                    let title = theme::bold("voicespeak").size(28.0);
-                    ui.label(title.color(theme::accent(ui)));
-                    if self.retry.is_some() || (self.net.is_some() && self.password.is_empty()) {
-                        self.waiting(ui);
-                    } else {
-                        self.form(ui);
-                    }
-                });
-            });
-        });
-    }
-
-    fn waiting(&mut self, ui: &mut egui::Ui) {
-        let server = self.saved.last.and_then(|i| self.saved.servers.get(i));
-        let title = server.map_or("the server", |s| &s.title);
-        ui.label(format!("Connecting to {title}"));
-        ui.add_space(8.0);
-        ui.spinner();
-        ui.label(RichText::new(&self.error).small().color(theme::dim(ui)));
-        if ui.button("Cancel").clicked() {
-            self.disconnect();
-            self.saved.last = None;
-        }
-    }
-
-    fn form(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Talk, type, show your screen").color(theme::dim(ui)));
-        ui.add_space(8.0);
-        ui.columns(3, |columns| {
-            let modes = [
-                (Mode::Join, "Join"),
-                (Mode::LogIn, "Log in"),
-                (Mode::Host, "Host"),
-            ];
-            for (ui, (mode, label)) in columns.iter_mut().zip(modes) {
-                let tab = egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow()));
-                let tab = tab
-                    .selected(self.mode == mode)
-                    .min_size(vec2(ui.available_width(), 34.0));
-                if ui.add(tab).clicked() {
-                    self.mode = mode;
-                    self.error.clear();
-                }
-            }
-        });
-        let hint = match self.mode {
-            Mode::Join => "Paste an invite link and choose a name and password.",
-            Mode::LogIn => "For a server where you have an account.",
-            Mode::Host => {
-                "Your own server on this computer, free and in one click. It runs while this app is open."
-            }
-        };
-        ui.label(RichText::new(hint).small().color(theme::dim(ui)));
-        let mut enter = false;
-        let fields = [
-            ("Invite link", &mut self.link, false),
-            ("Your name", &mut self.saved.name, false),
-            ("Password", &mut self.password, true),
-        ];
-        for (label, value, secret) in fields.into_iter().skip((self.mode == Mode::Host) as usize) {
-            let label = match (self.mode, label) {
-                (Mode::LogIn, "Invite link") => "Invite link or server address",
-                (_, label) => label,
-            };
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                let label = ui.label(theme::bold(label).small().color(theme::dim(ui)));
-                let edit = egui::TextEdit::singleline(value)
-                    .password(secret)
-                    .margin(Margin::symmetric(12, 9));
-                let edit = ui
-                    .add(edit.desired_width(f32::INFINITY))
-                    .labelled_by(label.id);
-                enter |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            });
-        }
-        let (address, code) = link::split(&self.link);
-        if self.mode != Mode::Host && link::is_exposed(&address) {
-            let warning =
-                "Not encrypted: others on the network can read this. Use a wss:// address";
-            ui.label(RichText::new(warning).small().color(theme::alert(ui)));
-        }
-        ui.label(RichText::new(&self.error).color(theme::alert(ui)));
-        let busy = self.net.is_some();
-        let label = match self.mode {
-            _ if busy => "Connecting",
-            Mode::Join => "Join",
-            Mode::LogIn => "Log in",
-            Mode::Host => "Start hosting",
-        };
-        let name = self.saved.name.trim().to_string();
-        let ready = !busy
-            && (1..=MAX_NAME).contains(&name.chars().count())
-            && !self.password.is_empty()
-            && (self.mode == Mode::Host || !self.link.trim().is_empty());
-        let button = theme::primary(ui, label);
-        let clicked = ui
-            .add_enabled_ui(ready, |ui| {
-                ui.add_sized(vec2(360.0, 40.0), button).clicked()
-            })
-            .inner;
-        if !clicked && !(enter && ready) {
-            return;
-        }
-        self.error.clear();
-        let password = self.password.clone();
-        let mut server = Known {
-            name: name.clone(),
-            ..Default::default()
-        };
-        let enter = match (self.mode, code) {
-            (Mode::Host, _) => {
-                if password.chars().count() < MIN_PASSWORD {
-                    self.error = format!("Passwords have at least {MIN_PASSWORD} characters");
-                    return;
-                }
-                if !self.start_host(ui.ctx()) {
-                    return;
-                }
-                server.mine = true;
-                match &self.host {
-                    Some(host) if host.empty => ClientMsg::Register {
-                        name,
-                        password,
-                        invite: host.invite.clone(),
-                    },
-                    _ => ClientMsg::Login { name, password },
-                }
-            }
-            (Mode::LogIn, _) => ClientMsg::Login { name, password },
-            (Mode::Join, Some(invite)) => ClientMsg::Register {
-                name,
-                password,
-                invite,
-            },
-            (Mode::Join, None) => {
-                self.error = "That link is incomplete. Ask for the whole invite link".into();
-                return;
-            }
-        };
-        if !server.mine {
-            server.address = address;
-        }
-        self.connect(server, &enter, ui.ctx());
     }
 }
 

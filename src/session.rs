@@ -19,6 +19,7 @@ use eframe::egui::{
     self, Align, Align2, AtomExt as _, Color32, FontId, Frame, Layout, Margin, Popup,
     PopupCloseBehavior, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, pos2, vec2,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,
@@ -26,7 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use voicespeak::*;
-use windows::{Float, Floating, Managing, presence_name};
+use windows::{Asking, Float, Floating, Managing, presence_name};
 
 /// What the session borrows from the app for a frame.
 pub struct Env<'a> {
@@ -35,15 +36,32 @@ pub struct Env<'a> {
     pub controls: &'a Arc<Controls>,
     /// This app hosts the server.
     pub mine: bool,
+    /// The server and the channel of a call that runs on another server.
+    pub elsewhere: Option<(String, String)>,
+}
+
+/// What the user does not want to hear of on this server.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Quiet {
+    pub all: bool,
+    pub places: HashSet<Place>,
+    /// Their messages are hidden too.
+    pub people: HashSet<u32>,
 }
 
 /// What the session cannot do itself.
 pub enum Want {
     Settings,
-    Rename(String),
+    /// Tells every server.
+    Everywhere(ClientMsg),
     Invite,
     StopHosting,
-    LogOut,
+    /// Leave this server for good.
+    Leave,
+    /// End the call on another server, or go there.
+    HangUp,
+    SeeCall,
     /// Play this louder or quieter, and remember it.
     Volume(audio::Source, f32),
     /// Remember this screen quality.
@@ -69,6 +87,9 @@ enum Action {
     Delete(u64),
     Pin(u64),
     React(u64, String),
+    Vote(u64, usize),
+    /// Goes to this message, however old it is.
+    Jump(u64),
     Older,
     Save(FileInfo),
     Zoom(FileInfo),
@@ -81,12 +102,16 @@ enum Action {
 enum Ask {
     DeleteRoom(u32),
     Ban(u32),
+    Kick(u32),
+    NewOwner(u32),
+    Leave,
 }
 
 pub struct Session {
     pub me: u32,
     pub wants: Vec<Want>,
     pub server: Server,
+    pub quiet: Quiet,
     /// Shown for a few seconds.
     toast: Option<(String, Instant)>,
     pub files: Files,
@@ -111,6 +136,14 @@ pub struct Session {
     /// The channel being created or changed.
     changing: Option<Room>,
     managing: Option<Managing>,
+    /// The poll being written.
+    asking: Option<Asking>,
+    /// The message to go to, and the oldest one that was loaded when older ones were last asked for.
+    jump: Option<(u64, Option<u64>)>,
+    /// A message that stands out for a moment.
+    marked: Option<(u64, Instant)>,
+    /// When the user last wrote something. The end of the conversation comes into view then.
+    sent: Option<Instant>,
     drafts: HashMap<Place, String>,
     attached: Option<PathBuf>,
     reply: Option<u64>,
@@ -281,6 +314,7 @@ impl Session {
             me,
             wants: vec![],
             server,
+            quiet: Quiet::default(),
             toast: None,
             files,
             view: first_room(&rooms),
@@ -300,6 +334,10 @@ impl Session {
             float: None,
             changing: None,
             managing: None,
+            asking: None,
+            jump: None,
+            marked: None,
+            sent: None,
             drafts: HashMap::new(),
             attached: None,
             reply: None,
@@ -340,6 +378,15 @@ impl Session {
             ServerMsg::Server(server) => self.server = server,
             ServerMsg::Rooms(rooms) => {
                 self.rooms = rooms;
+                // Whoever gets back into a channel has missed something.
+                let known = |p: &Place| match p {
+                    Place::Room(id) => self.rooms.iter().any(|r| r.id == *id),
+                    Place::Dm(_) => true,
+                };
+                self.chats.retain(|p, _| known(p));
+                self.complete.retain(known);
+                self.unread.retain(|p, _| known(p));
+                self.mentions.retain(|p, _| known(p));
                 if let View::Chat(Place::Room(id)) | View::Voice(id) = self.view
                     && self.room(id).is_none()
                 {
@@ -370,7 +417,7 @@ impl Session {
             ServerMsg::Chat(chat) => {
                 if chat.author != self.me {
                     *self.unread.entry(chat.place).or_default() += 1;
-                    if text::mentions(&chat.text, self.name(self.me)) {
+                    if self.mentions_me(&chat.text) {
                         *self.mentions.entry(chat.place).or_default() += 1;
                     }
                 }
@@ -449,19 +496,51 @@ impl Session {
             return None;
         };
         let seen = focused && self.view == View::Chat(chat.place);
-        if chat.author == self.me || seen || self.quiet() {
-            None
-        } else if text::mentions(&chat.text, self.name(self.me)) {
-            Some(audio::MENTION)
-        } else {
-            Some(audio::MESSAGE)
+        let busy = |p: &Person| p.presence == Presence::DoNotDisturb;
+        let blocked = self.quiet.people.contains(&chat.author);
+        if chat.author == self.me || seen || blocked || self.me().is_some_and(busy) {
+            return None;
         }
+        let mention = self.mentions_me(&chat.text);
+        // Muting is against the noise, not against being called.
+        if self.is_muted(chat.place) && !mention {
+            return None;
+        }
+        Some(if mention {
+            audio::MENTION
+        } else {
+            audio::MESSAGE
+        })
     }
 
-    /// Nothing may make a sound or flash.
-    pub fn quiet(&self) -> bool {
-        self.me()
-            .is_some_and(|p| p.presence == Presence::DoNotDisturb)
+    fn is_muted(&self, place: Place) -> bool {
+        let blocked = matches!(place, Place::Dm(peer) if self.quiet.people.contains(&peer));
+        blocked || self.quiet.all || self.quiet.places.contains(&place)
+    }
+
+    /// By name, by a role, or with everybody else.
+    fn mentions_me(&self, text: &str) -> bool {
+        let Some(me) = self.me() else { return false };
+        let badges = self.server.badges.iter();
+        let badges = badges.filter(|b| me.badges.contains(&b.id));
+        let names: Vec<_> = badges.map(|b| b.name.as_str()).chain([&*me.name]).collect();
+        text::mentions(text, &names)
+    }
+
+    /// Whether there is anything new, and how much of it is for this user.
+    pub fn waiting(&self) -> (bool, u32) {
+        let heard = self.unread.iter().filter(|(p, _)| !self.is_muted(**p));
+        let direct = heard.clone().filter(|(p, _)| matches!(p, Place::Dm(_)));
+        let count = direct.map(|(_, n)| n).chain(self.mentions.values()).sum();
+        (heard.count() > 0, count)
+    }
+
+    /// The picture of the server.
+    pub fn icon(&self) -> Option<egui::TextureHandle> {
+        match self.files.preview(self.server.icon.as_ref()?) {
+            Preview::Ready(picture) => Some(picture),
+            _ => None,
+        }
     }
 
     pub fn me(&self) -> Option<&Person> {
@@ -487,6 +566,10 @@ impl Session {
 
     fn may_pin(&self, chat: &Chat) -> bool {
         matches!(chat.place, Place::Dm(_)) || self.may(MANAGE_MESSAGES)
+    }
+
+    fn may_edit(&self, chat: &Chat) -> bool {
+        chat.author == self.me && !chat.joined && chat.poll.is_none()
     }
 
     fn may_delete(&self, chat: &Chat) -> bool {
@@ -544,6 +627,7 @@ impl Session {
         self.attached = None;
         self.search.clear();
         self.pins = false;
+        self.jump = None;
         self.new_from = None;
         self.away = true;
         self.view = view;
@@ -557,20 +641,34 @@ impl Session {
         self.person(self.me)?.voice
     }
 
-    fn open_audio(&mut self, env: &Env) -> bool {
+    /// The channel that the user talks in.
+    pub fn call_name(&self) -> String {
+        let room = self.voice_room().unwrap_or_default();
+        self.room_name_of(room).into()
+    }
+
+    /// Shows who is in the call.
+    pub fn see_call(&mut self) {
+        if let Some(room) = self.voice_room() {
+            self.show(View::Voice(room));
+        }
+    }
+
+    /// Opens the devices again if one stopped working.
+    pub fn check_audio(&mut self, net: &Net, settings: &Settings, controls: &Arc<Controls>) {
+        // The pause keeps a device that fails right away from being reopened in a tight loop.
+        if self.call_opened.elapsed() > Duration::from_secs(2) && controls.failed.load(Relaxed) {
+            self.reopen_audio(net, settings, controls);
+        }
+    }
+
+    fn open_audio(&mut self, net: &Net, settings: &Settings, controls: &Arc<Controls>) -> bool {
         self.call = None;
         self.call_opened = Instant::now();
-        env.controls.failed.store(false, Relaxed);
-        let mic = audio::open_mic(
-            &env.settings.mic,
-            Some(env.net.out.clone()),
-            env.controls.clone(),
-        );
-        let speakers = audio::open_speakers(
-            &env.settings.speakers,
-            env.net.mixer.clone(),
-            env.controls.clone(),
-        );
+        controls.failed.store(false, Relaxed);
+        let mic = audio::open_mic(&settings.mic, Some(net.out.clone()), controls.clone());
+        let speakers =
+            audio::open_speakers(&settings.speakers, net.mixer.clone(), controls.clone());
         match mic.and_then(|mic| Ok([mic, speakers?])) {
             Ok(call) => self.call = Some(call),
             Err(e) => self.notice(format!("Cannot open audio: {e}")),
@@ -579,9 +677,9 @@ impl Session {
     }
 
     /// Switches a running call to the devices chosen in the settings, or to working ones.
-    pub fn reopen_audio(&mut self, env: &Env) {
-        if !self.open_audio(env) {
-            self.leave_voice(env);
+    pub fn reopen_audio(&mut self, net: &Net, settings: &Settings, controls: &Arc<Controls>) {
+        if !self.open_audio(net, settings, controls) {
+            self.leave_voice(net);
         }
     }
 
@@ -592,20 +690,15 @@ impl Session {
             return self.notice("That channel is full");
         }
         self.stop_share(env.net);
-        if self.in_call() || self.open_audio(env) {
+        if self.in_call() || self.open_audio(env.net, env.settings, env.controls) {
             env.net.send(&ClientMsg::Voice { room: Some(room) });
         }
     }
 
-    fn leave_voice(&mut self, env: &Env) {
-        self.stop_share(env.net);
+    pub fn leave_voice(&mut self, net: &Net) {
+        self.stop_share(net);
         self.call = None;
-        env.net.send(&ClientMsg::Voice { room: None });
-    }
-
-    pub fn send_mic(&self, env: &Env) {
-        let (muted, deaf) = (env.controls.off(), env.controls.deaf.load(Relaxed));
-        env.net.send(&ClientMsg::Mic { muted, deaf });
+        net.send(&ClientMsg::Voice { room: None });
     }
 
     fn pick_screen(&mut self, env: &Env) {
@@ -632,18 +725,18 @@ impl Session {
         }
     }
 
-    fn start_share(&mut self, env: &Env, ctx: &egui::Context, id: u32, quality: Quality) {
+    fn start_share(&mut self, net: &Net, ctx: &egui::Context, id: u32, quality: Quality) {
         self.picker.clear();
-        env.net.send(&ClientMsg::Share { on: true });
-        let outs = [env.net.out.clone(), env.net.video.clone()];
-        let events = env.net.events_tx.clone();
+        net.send(&ClientMsg::Share { on: true });
+        let outs = [net.out.clone(), net.video.clone()];
+        let events = net.events_tx.clone();
         self.share = Some(Share::start(id, quality, outs, events, ctx.clone()));
     }
 
     /// Applies a changed quality to a running share.
-    pub fn restart_share(&mut self, env: &Env, ctx: &egui::Context) {
+    pub fn restart_share(&mut self, net: &Net, ctx: &egui::Context, quality: Quality) {
         if let Some(id) = self.share.take().map(|s| s.monitor) {
-            self.start_share(env, ctx, id, env.settings.screen);
+            self.start_share(net, ctx, id, quality);
         }
     }
 
@@ -680,13 +773,6 @@ impl Session {
             self.files.paste();
         }
         self.v_down = v_down || pasted || self.v_down && !v_up;
-        // The pause keeps a device that fails right away from being reopened in a tight loop.
-        if self.in_call()
-            && self.call_opened.elapsed() > Duration::from_secs(2)
-            && env.controls.failed.load(Relaxed)
-        {
-            self.reopen_audio(env);
-        }
         let room = self.voice_room();
         self.screens.retain(|id, _| {
             self.people
@@ -745,6 +831,7 @@ impl Session {
         self.go_window(&ctx, env);
         self.channel_window(&ctx, env);
         self.server_window(&ctx, env);
+        self.poll_window(&ctx, env);
         self.floating(&ctx, env);
     }
 
@@ -756,6 +843,8 @@ impl Session {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if self.in_call() {
                     self.call_dock(ui, env);
+                } else if let Some((server, room)) = &env.elsewhere {
+                    self.other_call(ui, server, room);
                 }
                 let fill = self.dock_fill(ui);
                 panel(ui, 8).fill(fill).show(ui, |ui| {
@@ -847,18 +936,29 @@ impl Session {
             if menu_item(ui, "Invite friends", "👤", blue) {
                 self.wants.push(Want::Invite);
             }
+            let label = match self.quiet.all {
+                true => "Unmute server",
+                false => "Mute server",
+            };
+            if menu_item(ui, label, "🔇", None) {
+                self.quiet.all = !self.quiet.all;
+            }
             if self.role() == Role::Owner && menu_item(ui, "Server settings", "⚙", None) {
                 self.manage();
             }
             if self.may(MANAGE_ROOMS) && menu_item(ui, "Create channel", "+", None) {
                 self.changing = Some(Room::default());
             }
-            ui.separator();
+            // The owner first has to make somebody else the owner.
+            let owner = self.role() == Role::Owner;
+            if env.mine || !owner {
+                ui.separator();
+            }
             if env.mine && menu_item(ui, "Stop hosting", "", red) {
                 self.wants.push(Want::StopHosting);
             }
-            if menu_item(ui, "Log out", "", red) {
-                self.wants.push(Want::LogOut);
+            if !owner && menu_item(ui, "Leave server", "", red) {
+                self.ask = Some(Ask::Leave);
             }
         });
     }
@@ -912,10 +1012,16 @@ impl Session {
                 heading(ui, "Direct messages");
             });
         }
-        for id in &self.dms {
-            let view = View::Chat(Place::Dm(*id));
+        for id in self.dms.clone().iter() {
+            let place = Place::Dm(*id);
+            if self.quiet.people.contains(id) {
+                continue;
+            }
+            let view = View::Chat(place);
             let presence = self.person(*id).and_then(presence_of);
-            let unread = self.unread.get(&Place::Dm(*id)).copied().unwrap_or(0);
+            let muted = self.is_muted(place);
+            let unread = self.unread.get(&place).copied().unwrap_or(0);
+            let unread = if muted { 0 } else { unread };
             let space = egui::Atom::default().atom_size(vec2(24.0, 24.0));
             let selected = self.view == view;
             let row = row(ui, space, self.name(*id), selected, unread > 0, unread);
@@ -926,6 +1032,7 @@ impl Session {
             if row.clicked() {
                 go = Some(view);
             }
+            row.context_menu(|ui| self.place_menu(ui, env, place));
         }
         if let Some(view) = go {
             self.go(env, view);
@@ -937,17 +1044,29 @@ impl Session {
         let place = Place::Room(room.id);
         let (glyph, view) = match room.voice {
             true => ("🔊", View::Voice(room.id)),
-            false => ("#", View::Chat(place)),
+            false if room.roles.is_empty() => ("#", View::Chat(place)),
+            false => ("🔒", View::Chat(place)),
         };
         let selected = self.view == view;
-        let unread = !room.voice && self.unread.contains_key(&place);
+        let muted = !room.voice && self.is_muted(place);
+        let unread = !room.voice && !muted && self.unread.contains_key(&place);
         let here = room.voice && self.voice_room() == Some(room.id);
         if folded && !selected && !unread && !here {
             return None;
         }
         let mentions = self.mentions.get(&place).copied().unwrap_or(0);
         let mark = RichText::new(glyph).color(dim(ui));
-        let row = row(ui, mark, &room.name, selected, unread, mentions);
+        let row = ui
+            .scope(|ui| {
+                if muted && !self.quiet.all && !selected {
+                    ui.set_opacity(0.5);
+                }
+                row(ui, mark, &room.name, selected, unread, mentions)
+            })
+            .inner;
+        if !room.voice {
+            row.context_menu(|ui| self.place_menu(ui, env, place));
+        }
         let mut go = row.clicked().then_some(view);
         let there = self.people.iter().filter(|p| p.voice == Some(room.id));
         let there: Vec<_> = there.cloned().collect();
@@ -1025,7 +1144,7 @@ impl Session {
                 true => ("🔊", &r.name, View::Voice(r.id)),
                 false => ("#", &r.name, View::Chat(Place::Room(r.id))),
             });
-            let people = self.people.iter().filter(|p| p.id != self.me && !p.banned);
+            let people = self.others();
             let people = people.map(|p| ("•", &p.name, View::Chat(Place::Dm(p.id))));
             let part = wanted.trim().to_lowercase();
             let mut found: Vec<_> = rooms
@@ -1049,7 +1168,6 @@ impl Session {
 
     fn mic_buttons(&self, ui: &mut Ui, env: &Env, size: f32) {
         let (muted, deaf) = (env.controls.off(), env.controls.deaf.load(Relaxed));
-        let mut changed = false;
         let color = deaf.then(|| alert(ui));
         if icon(
             ui,
@@ -1061,7 +1179,6 @@ impl Session {
         .clicked()
         {
             env.controls.deaf.store(!deaf, Relaxed);
-            changed = true;
         }
         let color = muted.then(|| alert(ui));
         if icon(
@@ -1076,11 +1193,53 @@ impl Session {
             // Unmuting while deafened turns both back on.
             env.controls.muted.store(!muted, Relaxed);
             env.controls.deaf.store(false, Relaxed);
-            changed = true;
         }
-        if changed {
-            self.send_mic(env);
+    }
+
+    /// What can be done with a channel or a conversation from outside.
+    fn place_menu(&mut self, ui: &mut Ui, env: &Env, place: Place) {
+        ui.set_width(180.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let on = self.quiet.places.contains(&place);
+        if menu_item(ui, if on { "Unmute" } else { "Mute" }, "🔇", None) {
+            match on {
+                true => self.quiet.places.remove(&place),
+                false => self.quiet.places.insert(place),
+            };
+            ui.close();
         }
+        if self.unread.contains_key(&place) && menu_item(ui, "Mark as read", "✔", None) {
+            self.unread.remove(&place);
+            self.mentions.remove(&place);
+            // The server takes the newest one if this is later.
+            let id = i64::MAX as u64;
+            env.net.send(&ClientMsg::Read { place, id });
+            ui.close();
+        }
+    }
+
+    /// Everybody else who is a member.
+    fn others(&self) -> impl Iterator<Item = &Person> {
+        let here = |p: &&Person| p.id != self.me && !p.banned && !p.gone;
+        self.people.iter().filter(here)
+    }
+
+    /// The call on another server, which goes on while this one is on screen.
+    fn other_call(&mut self, ui: &mut Ui, server: &str, room: &str) {
+        panel(ui, 12).fill(self.dock_fill(ui)).show(ui, |ui| {
+            let size = vec2(ui.available_width(), 34.0);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                if icon(ui, "📞", "Leave voice", None, 30.0).clicked() {
+                    self.wants.push(Want::HangUp);
+                }
+                if icon(ui, "↪", "Go to the call", None, 30.0).clicked() {
+                    self.wants.push(Want::SeeCall);
+                }
+                let title = bold("Voice connected").color(live(ui));
+                two_lines(ui, title, &format!("{room} / {server}"), dim(ui));
+            });
+        });
+        ui.add_space(if look(ui).floating { 8.0 } else { 1.0 });
     }
 
     fn call_dock(&mut self, ui: &mut Ui, env: &Env) {
@@ -1094,7 +1253,7 @@ impl Session {
                 };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon(ui, "📞", "Leave voice", None, 30.0).clicked() {
-                        self.leave_voice(env);
+                        self.leave_voice(env.net);
                     }
                     let title = bold(title).color(live(ui));
                     two_lines(ui, title, &place, dim(ui));
@@ -1132,7 +1291,7 @@ impl Session {
         }
         let standard = groups.len();
         groups.extend(["Online", "Offline", "Banned"].map(|name| (name.to_string(), vec![])));
-        for p in &self.people {
+        for p in self.people.iter().filter(|p| !p.gone || p.banned) {
             let badge = self.badge(p).map(|b| b.id);
             let index = match (p.online, p.banned) {
                 (true, _) => {
@@ -1327,6 +1486,7 @@ impl Session {
                     area.show(ui, |ui| self.messages(ui, place, &mut action));
                 });
             });
+        self.look_for_jump(place, &mut action);
         if let Some(action) = action {
             self.act(ui.ctx(), env, place, action);
         }
@@ -1373,8 +1533,19 @@ impl Session {
             Action::Delete(id) => env.net.send(&ClientMsg::Delete { id }),
             Action::Pin(id) => env.net.send(&ClientMsg::Pin { id }),
             Action::React(id, emoji) => react(env, id, &emoji),
+            Action::Vote(id, answer) => env.net.send(&ClientMsg::Vote { id, answer }),
+            Action::Jump(id) => {
+                self.search.clear();
+                self.pins = false;
+                self.found.clear();
+                self.jump = Some((id, None));
+                return;
+            }
             Action::Older => {
                 let before = self.chats[&place].first().map(|c| c.id);
+                if let Some((_, asked)) = &mut self.jump {
+                    *asked = before;
+                }
                 env.net.send(&ClientMsg::History {
                     place,
                     before,
@@ -1391,6 +1562,21 @@ impl Session {
             Action::Open(what, at, corner) => return self.open(what, at, corner),
         }
         ctx.memory_mut(|m| m.request_focus("draft".into()));
+    }
+
+    /// Loads older messages until the one to go to is there.
+    fn look_for_jump(&mut self, place: Place, action: &mut Option<Action>) {
+        let Some((id, asked)) = self.jump else { return };
+        let oldest = self.chats[&place].first().map(|c| c.id);
+        if self.chats[&place].iter().any(|c| c.id == id) {
+            self.jump = None;
+            self.marked = Some((id, Instant::now()));
+        } else if self.complete.contains(&place) || oldest.is_some_and(|o| o < id) {
+            self.jump = None;
+            self.notice("That message is gone");
+        } else if oldest.is_some() && oldest != asked && action.is_none() {
+            *action = Some(Action::Older);
+        }
     }
 
     /// The view shows `found`.
@@ -1431,9 +1617,9 @@ impl Session {
         }
         let mut last: Option<&Chat> = None;
         let compact = look(ui).compact;
-        let me = self.name(self.me);
         let names = self.people.iter().map(|p| p.name.as_str());
-        let names: Vec<_> = names.chain(text::ALL).collect();
+        let badges = self.server.badges.iter().map(|b| b.name.as_str());
+        let names: Vec<_> = names.chain(badges).chain(text::ALL).collect();
         for chat in chats.iter().filter(|c| c.pinned || !self.pins) {
             // Messages sent close together share one heading.
             let day = local(chat.time).date_naive();
@@ -1469,12 +1655,28 @@ impl Session {
                     ui.set_min_width(ui.available_width());
                     ui.push_id(chat.id, |ui| match chat.joined {
                         true => self.joined(ui, chat),
+                        false if self.quiet.people.contains(&chat.author) => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(56.0);
+                                let text = "A message from somebody you blocked";
+                                ui.label(RichText::new(text).small().color(dim(ui)));
+                            });
+                        }
                         false => self.message(ui, chat, follows, &names, action),
                     });
                 });
             let rect = row.response.rect;
             let hovered = ui.rect_contains_pointer(rect);
-            let fill = if text::mentions(&chat.text, me) {
+            let marked = self.marked.filter(|(id, _)| *id == chat.id);
+            let marked = marked.map(|(_, since)| since.elapsed().as_secs_f32());
+            if marked.is_some_and(|s| s < 0.5) {
+                ui.scroll_to_rect(rect, Some(Align::Center));
+                ui.ctx().request_repaint();
+            }
+            let fill = if marked.is_some_and(|s| s < 2.5) {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                accent(ui).gamma_multiply(0.25)
+            } else if self.mentions_me(&chat.text) {
                 let bar = rect.with_max_x(rect.left() + 2.0);
                 ui.painter().rect_filled(bar, 0, theme::GOLD);
                 theme::GOLD.gamma_multiply(0.1)
@@ -1502,6 +1704,10 @@ impl Session {
             ui.vertical_centered(|ui| ui.label(RichText::new(text).color(dim(ui))));
         }
         ui.add_space(16.0);
+        if self.sent.is_some_and(|s| s.elapsed().as_secs_f32() < 0.5) {
+            ui.scroll_to_cursor(Some(Align::Max));
+            ui.ctx().request_repaint();
+        }
         let now = ui.cursor().top() - top;
         if (now - used).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(used_id, now));
@@ -1569,7 +1775,17 @@ impl Session {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(picture + GAP);
                 let quote = RichText::new(quote).small().color(dim(ui));
-                let quote = ui.add(egui::Label::new(quote).truncate()).rect;
+                let label = egui::Label::new(quote).truncate().sense(Sense::click());
+                let label = ui.add(label);
+                if chat.reply.as_ref().is_some_and(|r| r.original.is_some())
+                    && label
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    *action = reply.id.map(Action::Jump);
+                }
+                let quote = label.rect;
                 // From the picture up to the quote.
                 let corner = quote.left_center() - vec2(GAP + picture / 2.0, 0.0);
                 let line = vec![
@@ -1627,6 +1843,9 @@ impl Session {
                 }
                 if let Some(file) = &chat.file {
                     self.file(ui, file, action);
+                }
+                if let Some(poll) = &chat.poll {
+                    self.poll(ui, chat.id, poll, action);
                 }
                 let marks = match (chat.pinned, chat.edited) {
                     (true, true) => "📌 pinned (edited)",
@@ -1729,6 +1948,14 @@ impl Session {
     }
 
     fn toolbar(&self, ui: &mut Ui, row: Rect, chat: &Chat, action: &mut Option<Action>) {
+        // From what was found, it can only be gone to.
+        if self.searching() {
+            let at = Rect::from_min_size(row.right_top() - vec2(88.0, -4.0), vec2(72.0, 28.0));
+            if ui.put(at, egui::Button::new("Jump")).clicked() {
+                *action = Some(Action::Jump(chat.id));
+            }
+            return;
+        }
         const BUTTONS: f32 = 6.0;
         let width = BUTTONS * 30.0 + 4.0;
         // Over the edge above, as far as the pointer still counts as being on this message.
@@ -1751,7 +1978,7 @@ impl Session {
             let picker = Float::Emoji(Some(chat.id));
             *action = Some(Action::Open(picker, at, Align2::RIGHT_CENTER));
         }
-        if chat.author == self.me && !chat.joined {
+        if self.may_edit(chat) {
             if icon(&mut ui, "✏", "Edit", None, 28.0).clicked() {
                 *action = Some(Action::Edit(chat.id));
             }
@@ -1808,16 +2035,20 @@ impl Session {
         bar.corner_radius(8).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let editing = self.editing.is_some();
-                if ui
-                    .add_enabled_ui(!editing, |ui| {
-                        // The top alignment would move the picture inside the button too.
-                        ui.horizontal(|ui| icon(ui, "+", "Upload a file", None, 32.0).clicked())
-                            .inner
-                    })
-                    .inner
-                {
-                    self.files.pick();
-                }
+                let more = ui.add_enabled_ui(!editing, |ui| {
+                    // The top alignment would move the picture inside the button too.
+                    ui.horizontal(|ui| icon(ui, "+", "Upload a file or make a poll", None, 32.0))
+                        .inner
+                });
+                Popup::menu(&more.inner).width(180.0).show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if menu_item(ui, "Upload a file", "📄", None) {
+                        self.files.pick();
+                    }
+                    if menu_item(ui, "Create a poll", "📊", None) {
+                        self.asking = Some(Asking::default());
+                    }
+                });
                 // Leaves space for the button behind it.
                 let width = ui.available_width() - 40.0;
                 let draft = self.drafts.entry(place).or_default();
@@ -1854,6 +2085,11 @@ impl Session {
                 if edit.has_focus() && ui.input(enter) {
                     self.submit(env, place);
                 }
+                let up = |i: &egui::InputState| i.key_pressed(egui::Key::ArrowUp);
+                if edit.has_focus() && !editing && self.draft().is_empty() && ui.input(up) {
+                    self.edit_last(place);
+                    self.cursor_to_end(ui.ctx());
+                }
             })
         });
         let typing = |p: &&Person| self.typing.get(&p.id).is_some_and(|(at, _)| *at == place);
@@ -1879,8 +2115,9 @@ impl Session {
         let mut found: Vec<(Option<usize>, String, String)> = vec![];
         let start = if let Some((start, part)) = text::typing_mention(draft) {
             let part = part.to_lowercase();
-            let others = self.people.iter().filter(|p| p.id != self.me && !p.banned);
-            let names = others.map(|p| p.name.as_str()).chain(text::ALL);
+            let badges = self.server.badges.iter().map(|b| b.name.as_str());
+            let names = self.others().map(|p| p.name.as_str()).chain(badges);
+            let names = names.chain(text::ALL);
             let fits = |name: &&str| {
                 let name = name.to_lowercase();
                 name.starts_with(&part) && name != part
@@ -1939,19 +2176,31 @@ impl Session {
         ctx.memory_mut(|m| m.request_focus("draft".into()));
     }
 
+    /// Changes the newest message of the user.
+    fn edit_last(&mut self, place: Place) {
+        let last = self.chats[&place].iter().rev().find(|c| self.may_edit(c));
+        if let Some((id, text)) = last.map(|c| (c.id, c.text.clone())) {
+            self.editing = Some(id);
+            (self.reply, self.attached) = (None, None);
+            *self.draft() = text;
+        }
+    }
+
     fn submit(&mut self, env: &Env, place: Place) {
         let text = std::mem::take(self.draft());
         let text = match text.split_once(' ') {
             Some(("/me", rest)) => format!("*{}*", rest.trim()),
             Some(("/spoiler", rest)) => format!("||{}||", rest.trim()),
             Some(("/nick", name)) => {
-                self.wants.push(Want::Rename(name.trim().into()));
-                return;
+                // Only here. The settings change it everywhere.
+                let name = name.trim().into();
+                return env.net.send(&ClientMsg::Rename { name });
             }
             _ => emoji::replace_names(&text),
         };
         self.typing_sent = None;
         self.new_from = None;
+        self.sent = self.editing.is_none().then(Instant::now);
         if let Some(path) = self.attached.take() {
             self.files.send(path, place, text, self.reply.take());
         } else if text.trim().is_empty() {
@@ -2023,7 +2272,7 @@ impl Session {
                     }
                     let white = Some(Color32::WHITE);
                     if icon(ui, "📞", "Leave voice", white, 44.0).clicked() {
-                        self.leave_voice(env);
+                        self.leave_voice(env.net);
                     }
                 });
             });
@@ -2155,7 +2404,7 @@ impl Session {
         let (share, cancel) = modal.inner;
         if share {
             self.wants.push(Want::Quality(self.quality));
-            self.start_share(env, ctx, self.picker[self.picked].id, self.quality);
+            self.start_share(env.net, ctx, self.picker[self.picked].id, self.quality);
         } else if cancel || modal.should_close() {
             self.picker.clear();
         }
@@ -2208,6 +2457,27 @@ impl Session {
                 "Ban",
                 ClientMsg::Ban { id, banned: true },
             ),
+            Ask::Kick(id) => (
+                format!("Kick {}?", self.name(id)),
+                "They leave the server and lose their roles, but can join again with the invite link. Their messages stay.",
+                "Kick",
+                ClientMsg::Kick { id },
+            ),
+            Ask::NewOwner(id) => (
+                format!("Make {} the owner?", self.name(id)),
+                "They get full control of this server, and you become a moderator. Only they can undo this.",
+                "Give them the server",
+                ClientMsg::SetRole {
+                    id,
+                    role: Role::Owner,
+                },
+            ),
+            Ask::Leave => (
+                format!("Leave {}?", self.server.name),
+                "Your messages stay. To come back you need an invite link.",
+                "Leave server",
+                ClientMsg::Leave,
+            ),
         };
         let modal = egui::Modal::new("ask".into()).show(ctx, |ui| {
             ui.set_width(340.0);
@@ -2215,7 +2485,10 @@ impl Session {
             ui.label(detail);
             ui.horizontal(|ui| {
                 if ui.button(bold(yes).color(alert(ui))).clicked() {
-                    env.net.send(&msg);
+                    match msg {
+                        ClientMsg::Leave => self.wants.push(Want::Leave),
+                        msg => env.net.send(&msg),
+                    }
                     self.ask = None;
                 }
                 if ui.button("Cancel").clicked() {

@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use store::Store;
+use store::{Store, User};
 use tokio::{
     sync::Semaphore,
     task::spawn_blocking,
@@ -58,6 +58,17 @@ struct App {
 }
 
 const LOCKOUT: Duration = Duration::from_secs(30);
+const WRONG: &str = "Wrong name or password";
+
+fn may_enter(user: &User) -> Result<(), Refused> {
+    if user.banned {
+        return Err("You were banned from this server".into());
+    }
+    if user.gone {
+        return Err("You are not on this server any more. Join again with an invite link".into());
+    }
+    Ok(())
+}
 
 impl App {
     fn new(store: Store, invite: Option<String>) -> Result<Self, Refused> {
@@ -108,7 +119,7 @@ impl App {
             return Ok(());
         }
         self.wrong_guess(key);
-        Err("Wrong name or password".into())
+        Err(WRONG.into())
     }
 
     /// Checks the first message of a connection. Returns whose it is, and a token for coming back.
@@ -118,19 +129,15 @@ impl App {
                 let hub = self.hub();
                 let id = hub.store.use_login(&token)?;
                 let id = id.ok_or("Log in again with your password")?;
-                if hub.store.user(id)?.banned {
-                    return Err("You were banned from this server".into());
-                }
+                may_enter(&hub.store.user(id)?)?;
                 return Ok((id, None));
             }
             ClientMsg::Login { name, password } => {
                 let found = self.hub().store.find_user(name.trim())?;
-                let (user, hash) = found.ok_or("Wrong name or password")?;
+                let (user, hash) = found.ok_or(WRONG)?;
                 self.verify(user.name.to_lowercase(), password, hash)
                     .await?;
-                if user.banned {
-                    return Err("You were banned from this server".into());
-                }
+                may_enter(&user)?;
                 user.id
             }
             ClientMsg::Register {
@@ -146,11 +153,29 @@ impl App {
                     return Err("Wrong invite code".into());
                 }
                 let name = clean_name(&name)?;
-                let hash = self.hash(password).await?;
-                let mut hub = self.hub();
-                let id = hub.store.add_user(&name, &hash)?;
-                hub.greet(id)?;
-                id
+                let found = self.hub().store.find_user(&name)?;
+                if let Some((user, hash)) = found {
+                    // Somebody who left, or who has the account on another computer.
+                    self.verify(user.name.to_lowercase(), password, hash)
+                        .await
+                        .map_err(|e| match &*e.0 {
+                            WRONG => "That name is taken".into(),
+                            _ => e,
+                        })?;
+                    if user.gone && !user.banned {
+                        let mut hub = self.hub();
+                        hub.store.set_gone(user.id, false)?;
+                        hub.greet(user.id)?;
+                    }
+                    may_enter(&self.hub().store.user(user.id)?)?;
+                    user.id
+                } else {
+                    let hash = self.hash(password).await?;
+                    let mut hub = self.hub();
+                    let id = hub.store.add_user(&name, &hash)?;
+                    hub.greet(id)?;
+                    id
+                }
             }
             _ => return Err("This app does not match the server's version".into()),
         };
@@ -165,7 +190,7 @@ impl App {
         self.verify(name.to_lowercase(), old, hash)
             .await
             .map_err(|e| match &*e.0 {
-                "Wrong name or password" => "The current password is wrong".into(),
+                WRONG => "The current password is wrong".into(),
                 _ => e,
             })?;
         let hash = self.hash(new).await?;
@@ -291,7 +316,6 @@ async fn download(
     let viewer = app.who(&headers)?;
     let path = app
         .hub()
-        .store
         .file_for(viewer, &id)
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let data = spawn_blocking(move || std::fs::read(path)).await;
@@ -383,11 +407,25 @@ mod tests {
             token: token.clone().unwrap(),
         };
         assert_eq!(app.enter(resume(&login)).await.unwrap().0, ann);
+        let again = |password| app.enter(register("Ann", password, "code"));
+        assert!(again("something else").await.is_err(), "the name is taken");
+        assert_eq!(again("long enough").await.unwrap().0, ann, "the same one");
+        let (bob, login) = app
+            .enter(register("bob", "long enough", "code"))
+            .await
+            .unwrap();
+        app.hub().store.set_gone(bob, true).unwrap();
+        assert!(app.enter(resume(&login)).await.is_err());
+        let back = |invite| app.enter(register("bob", "long enough", invite));
+        assert!(back("wrong").await.is_err());
+        assert_eq!(back("code").await.unwrap().0, bob);
+        app.hub().store.set_gone(bob, true).unwrap();
+        app.hub().store.set_banned(bob, true).unwrap();
         assert!(
-            app.enter(register("Ann", "long enough", "code"))
-                .await
-                .is_err()
+            back("code").await.is_err(),
+            "the invite does not lift a ban"
         );
+        app.failures.lock().unwrap().clear();
         assert_eq!(app.enter(pass("long enough")).await.unwrap().0, ann);
 
         assert!(

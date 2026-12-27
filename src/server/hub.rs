@@ -1,11 +1,11 @@
 //! Who is connected, what they may do, and who hears about it.
 use super::{
     Refused,
-    store::{Store, User, now, random_id},
+    store::{Store, Stored, User, now, random_id},
 };
 use crate::*;
 use axum::{body::Bytes, extract::ws::Message};
-use std::collections::HashSet;
+use std::{collections::HashSet, path::PathBuf};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 pub const QUEUE: usize = 256;
@@ -65,6 +65,12 @@ fn clean_optional(name: &str) -> Result<String> {
     }
 }
 
+/// Moderators see every room, and so does everybody if it has no roles.
+fn sees(user: &User, room: &Room) -> bool {
+    let has = |r: &u32| user.badges.contains(r);
+    user.role >= Role::Moderator || room.roles.is_empty() || room.roles.iter().any(has)
+}
+
 /// Text may be empty only when a file comes with it.
 fn clean_text(text: &str, has_file: bool) -> Result<String> {
     let text = text.trim();
@@ -85,12 +91,14 @@ impl Hub {
         store.set("invite", &invite)?;
         let name = store.setting("name")?.unwrap_or("Voicespeak".into());
         let badges = store.badges()?;
+        let icon = store.setting("icon")?.filter(|i| !i.is_empty());
         Ok(Self {
             store,
             server: Server {
                 name,
                 invite,
                 badges,
+                icon,
             },
             fixed_invite,
             clients: vec![],
@@ -108,21 +116,26 @@ impl Hub {
         self.send(msg, |_| true);
     }
 
+    /// Everybody gets a list of their own: who hides, and who is in a room they cannot see, stays secret.
+    // shortcut: serializes everyone for everyone, share the lists if a server has hundreds of people.
     fn broadcast_people(&mut self) -> Result<()> {
-        let person = |u: User| {
+        let users = self.store.users()?;
+        let rooms = self.store.rooms()?;
+        let person = |u: &User| {
             let c = self.clients.iter().find(|c| c.id == u.id);
             Person {
-                can: self.can(&u),
+                can: self.can(u),
                 id: u.id,
-                name: u.name,
+                name: u.name.clone(),
                 role: u.role,
                 banned: u.banned,
-                avatar: u.avatar,
-                status: u.status,
+                gone: u.gone,
+                avatar: u.avatar.clone(),
+                status: u.status.clone(),
                 presence: u.presence,
-                bio: u.bio,
+                bio: u.bio.clone(),
                 color: u.color,
-                badges: u.badges,
+                badges: u.badges.clone(),
                 timed_out_until: u.timed_out_until,
                 online: c.is_some(),
                 voice: c.and_then(|c| c.voice),
@@ -131,24 +144,28 @@ impl Hub {
                 deaf: c.is_some_and(|c| c.deaf),
             }
         };
-        let truth: Vec<_> = self.store.users()?.into_iter().map(person).collect();
-        let hidden = |p: &Person| p.online && p.presence == Presence::Invisible;
-        let mut public = truth.clone();
-        for p in &mut public {
-            // Not even that somebody hides may leak.
-            if p.presence == Presence::Invisible {
-                (p.online, p.presence) = (false, Presence::Online);
+        let truth: Vec<_> = users.iter().map(person).collect();
+        let mut lists = vec![];
+        for me in users
+            .iter()
+            .filter(|u| self.clients.iter().any(|c| c.id == u.id))
+        {
+            let mut seen = truth.clone();
+            for p in seen.iter_mut().filter(|p| p.id != me.id) {
+                // Not even that somebody hides may leak.
+                if p.presence == Presence::Invisible {
+                    (p.online, p.presence) = (false, Presence::Online);
+                }
+                let hidden = |r: &Room| Some(r.id) == p.voice && !sees(me, r);
+                if rooms.iter().any(hidden) {
+                    (p.voice, p.sharing) = (None, false);
+                }
             }
+            lists.push((me.id, ServerMsg::People(seen)));
         }
-        for me in truth.iter().filter(|p| hidden(p)) {
-            let mut own = public.clone();
-            own.iter_mut()
-                .filter(|p| p.id == me.id)
-                .for_each(|p| *p = me.clone());
-            self.send(&ServerMsg::People(own), |c| c == me.id);
+        for (id, people) in lists {
+            self.send(&people, |c| c == id);
         }
-        let seen = |id| !truth.iter().any(|p| p.id == id && hidden(p));
-        self.send(&ServerMsg::People(public), seen);
         Ok(())
     }
 
@@ -160,13 +177,63 @@ impl Hub {
     fn badges_changed(&mut self) -> Result<()> {
         self.server.badges = self.store.badges()?;
         self.broadcast_server();
+        self.access_changed()
+    }
+
+    /// The rooms that this account may know about.
+    fn rooms_for(&self, me: u32) -> Result<Vec<Room>> {
+        let (user, mut rooms) = (self.store.user(me)?, self.store.rooms()?);
+        rooms.retain(|r| sees(&user, r));
+        Ok(rooms)
+    }
+
+    fn room_for(&self, me: u32, id: u32) -> Result<Room> {
+        let mut rooms = self.rooms_for(me)?.into_iter();
+        rooms
+            .find(|r| r.id == id)
+            .ok_or("That channel is gone".into())
+    }
+
+    /// Who may see what happens in this room.
+    fn audience(&self, room: u32) -> Result<Vec<u32>> {
+        let rooms = self.store.rooms()?;
+        let room = rooms.iter().find(|r| r.id == room);
+        let room = room.ok_or("That channel is gone")?;
+        let users = self.store.users()?.into_iter();
+        Ok(users.filter(|u| sees(u, room)).map(|u| u.id).collect())
+    }
+
+    /// After a change of rooms or roles: everybody gets the rooms they may see now, and leaves a call they may not.
+    fn access_changed(&mut self) -> Result<()> {
+        for id in self.clients.iter().map(|c| c.id).collect::<Vec<_>>() {
+            let rooms = self.rooms_for(id)?;
+            for c in self.clients.iter_mut().filter(|c| c.id == id) {
+                if c.voice.is_some_and(|v| !rooms.iter().any(|r| r.id == v)) {
+                    (c.voice, c.sharing) = (None, false);
+                }
+            }
+            self.send(&ServerMsg::Rooms(rooms), |c| c == id);
+        }
         self.broadcast_people()
     }
 
-    fn broadcast_rooms(&mut self) -> Result<()> {
-        let rooms = self.store.rooms()?;
-        self.broadcast(&ServerMsg::Rooms(rooms));
-        Ok(())
+    /// The message, if `me` can read it.
+    fn message_for(&self, me: u32, id: u64) -> Result<Stored> {
+        let stored = self.store.message(id)?;
+        if let Place::Room(room) = stored.place(me).ok_or("That message is gone")? {
+            self.room_for(me, room)
+                .map_err(|_| "That message is gone")?;
+        }
+        Ok(stored)
+    }
+
+    /// Where the file is, if `me` can read the message it belongs to or it belongs to none.
+    pub fn file_for(&self, me: u32, id: &str) -> Result<PathBuf> {
+        if let Some(message) = self.store.message_of(id)? {
+            self.message_for(me, message)?;
+        }
+        // The id is one from the database here, so it cannot point outside the folder.
+        Ok(self.store.path_of(id))
     }
 
     /// Sends a message to everyone in its conversation, each from their own side.
@@ -175,7 +242,8 @@ impl Hub {
         match stored.peer {
             None => {
                 let msg = wrap(self.store.chat(stored.author, id)?);
-                self.broadcast(&msg);
+                let audience = self.audience(stored.room.unwrap_or_default())?;
+                self.send(&msg, |c| audience.contains(&c));
             }
             Some(peer) => {
                 for viewer in [stored.author, peer] {
@@ -202,8 +270,12 @@ impl Hub {
         let (tx, rx) = channel(QUEUE);
         let (video, video_rx) = channel(VIDEO_QUEUE);
         let store = &self.store;
-        let (rooms, dms, unread) = (store.rooms()?, store.dms(id)?, store.unread(id)?);
-        let mentions = store.mentions(id)?;
+        let rooms = self.rooms_for(id)?;
+        let sees = |room: u32| rooms.iter().any(|r| r.id == room);
+        let (dms, mut unread) = (store.dms(id)?, store.unread(id)?);
+        unread.retain(|(place, _)| !matches!(place, Place::Room(r) if !sees(*r)));
+        let mut mentions = store.mentions(id)?;
+        mentions.retain(|(room, _)| sees(*room));
         let _ = tx.try_send(encode(&ServerMsg::Welcome {
             id,
             token: token.clone(),
@@ -240,8 +312,10 @@ impl Hub {
 
     fn check_place(&self, me: u32, place: Place) -> Result<()> {
         match place {
-            Place::Room(id) if self.store.rooms()?.iter().any(|r| r.id == id && !r.voice) => Ok(()),
-            Place::Room(_) => Err("That channel is gone".into()),
+            Place::Room(id) => match self.room_for(me, id)?.voice {
+                true => Err("That channel is for talking".into()),
+                false => Ok(()),
+            },
             Place::Dm(peer) if peer != me => self.store.user(peer).map(drop),
             Place::Dm(_) => Err("You cannot write to yourself".into()),
         }
@@ -294,10 +368,14 @@ impl Hub {
         }
     }
 
-    /// Slow mode and timeouts. Direct messages are nobody else's business.
+    /// Slow mode and timeouts. Direct messages are nobody else's business, but somebody has to be there to read them.
     fn check_pace(&self, me: u32, place: Place) -> Result<()> {
-        let Place::Room(id) = place else {
-            return Ok(());
+        let id = match place {
+            Place::Room(id) => id,
+            Place::Dm(peer) if self.store.user(peer)?.gone => {
+                return Err("They are not on this server any more".into());
+            }
+            Place::Dm(_) => return Ok(()),
         };
         self.check_timeout(me)?;
         let rooms = self.store.rooms()?;
@@ -323,6 +401,38 @@ impl Hub {
             self.deliver(message, ServerMsg::Chat)?;
         }
         Ok(())
+    }
+
+    /// Takes somebody off the server. Their messages stay.
+    fn remove(&mut self, id: u32, why: &str) -> Result<()> {
+        self.store.set_gone(id, true)?;
+        self.send(&ServerMsg::Error(why.into()), |c| c == id);
+        self.clients.retain(|c| c.id != id);
+        self.broadcast_people()
+    }
+
+    /// Everybody needs a room to read and write in.
+    fn check_last_room(&self, except: u32) -> Result<()> {
+        let open = |r: &Room| r.id != except && !r.voice && r.roles.is_empty();
+        match self.store.rooms()?.iter().any(open) {
+            true => Ok(()),
+            false => Err("One text channel for everyone has to stay".into()),
+        }
+    }
+
+    /// Writes a message and tells everyone who can read it.
+    fn write(
+        &mut self,
+        me: u32,
+        place: Place,
+        text: &str,
+        reply: Option<u64>,
+        file: Option<&str>,
+        poll: Option<&Poll>,
+    ) -> Result<()> {
+        let stored = self.store.add_message(me, place, text, reply, file, poll)?;
+        self.store.mark_read(me, place, stored.id)?;
+        self.deliver(stored.id, ServerMsg::Chat)
     }
 
     fn hang_up(&mut self, id: u32) {
@@ -375,6 +485,12 @@ impl Hub {
                 self.store.set("name", &self.server.name)?;
                 self.broadcast_server();
             }
+            ClientMsg::SetIcon { file } => {
+                self.need_owner(me)?;
+                self.store.set_icon(me, file.as_deref())?;
+                self.server.icon = file;
+                self.broadcast_server();
+            }
             ClientMsg::NewInvite => {
                 self.need(me, MANAGE_INVITE)?;
                 if self.fixed_invite {
@@ -394,14 +510,51 @@ impl Hub {
                 self.check_place(me, place)?;
                 self.check_pace(me, place)?;
                 let text = clean_text(&text, file.is_some())?;
-                let stored = self
-                    .store
-                    .add_message(me, place, &text, reply, file.as_deref())?;
-                self.store.mark_read(me, place, stored.id)?;
-                self.deliver(stored.id, ServerMsg::Chat)?;
+                self.write(me, place, &text, reply, file.as_deref(), None)?;
+            }
+            ClientMsg::Poll {
+                place,
+                question,
+                answers,
+                several,
+                hours,
+            } => {
+                self.check_place(me, place)?;
+                self.check_pace(me, place)?;
+                let question = clean_text(&question, false)?;
+                let answers: Vec<_> = answers.iter().map(|a| a.trim()).collect();
+                let odd = |a: &&str| {
+                    !(1..=MAX_ANSWER).contains(&a.chars().count()) || a.contains(char::is_control)
+                };
+                if !(2..=MAX_ANSWERS).contains(&answers.len()) || answers.iter().any(odd) {
+                    let text = format!(
+                        "A poll has 2 to {MAX_ANSWERS} answers with up to {MAX_ANSWER} characters"
+                    );
+                    return Err(text.into());
+                }
+                let poll = Poll {
+                    answers: answers.iter().map(|a| (a.to_string(), vec![])).collect(),
+                    several,
+                    ends: now() + u64::from(hours.clamp(1, MAX_POLL)) * 3_600_000,
+                };
+                self.write(me, place, &question, None, None, Some(&poll))?;
+            }
+            ClientMsg::Vote { id, answer } => {
+                let stored = self.message_for(me, id)?;
+                if stored.room.is_some() {
+                    self.check_timeout(me)?;
+                }
+                let poll = self.store.chat(me, id)?.poll;
+                let poll = poll.filter(|p| answer < p.answers.len());
+                let poll = poll.ok_or("There is no such answer")?;
+                if poll.ends <= now() {
+                    return Err("This poll is over".into());
+                }
+                self.store.vote(id, answer, me, poll.several)?;
+                self.deliver(id, ServerMsg::Update)?;
             }
             ClientMsg::Edit { id, text } => {
-                let stored = self.store.message(id)?;
+                let stored = self.message_for(me, id)?;
                 if stored.author != me {
                     return Err("You can only edit your own messages".into());
                 }
@@ -413,7 +566,7 @@ impl Hub {
                 self.deliver(id, ServerMsg::Update)?;
             }
             ClientMsg::Delete { id } => {
-                let stored = self.store.message(id)?;
+                let stored = self.message_for(me, id)?;
                 if stored.author != me {
                     // Moderators have no say in, or view of, direct messages.
                     stored.room.ok_or("That message is gone")?;
@@ -428,8 +581,7 @@ impl Hub {
                 self.send(&ServerMsg::Deleted(id), involved);
             }
             ClientMsg::Pin { id } => {
-                let stored = self.store.message(id)?;
-                stored.place(me).ok_or("That message is gone")?;
+                let stored = self.message_for(me, id)?;
                 if stored.room.is_some() {
                     self.need(me, MANAGE_MESSAGES)?;
                 }
@@ -442,8 +594,7 @@ impl Hub {
                 self.try_handle(me, ClientMsg::ReactWith { id, emoji })?;
             }
             ClientMsg::ReactWith { id, emoji } => {
-                let stored = self.store.message(id)?;
-                stored.place(me).ok_or("That message is gone")?;
+                let stored = self.message_for(me, id)?;
                 if stored.room.is_some() {
                     self.check_timeout(me)?;
                 }
@@ -462,8 +613,13 @@ impl Hub {
                 self.react(me, id, emoji)?;
             }
             ClientMsg::Typing {
-                place: place @ Place::Room(_),
-            } => self.send(&ServerMsg::Typing { id: me, place }, |c| c != me),
+                place: place @ Place::Room(room),
+            } => {
+                self.room_for(me, room)?;
+                let audience = self.audience(room)?;
+                let typing = ServerMsg::Typing { id: me, place };
+                self.send(&typing, |c| c != me && audience.contains(&c));
+            }
             ClientMsg::Typing {
                 place: Place::Dm(peer),
             } => {
@@ -508,10 +664,14 @@ impl Hub {
                 }
                 let category = clean_optional(&category)?;
                 self.store.add_room(&clean_name(&name)?, voice, &category)?;
-                self.broadcast_rooms()?;
+                self.access_changed()?;
             }
             ClientMsg::EditRoom(room) => {
                 self.need(me, MANAGE_ROOMS)?;
+                let old = self.room_for(me, room.id)?;
+                if !old.voice && !room.roles.is_empty() {
+                    self.check_last_room(room.id)?;
+                }
                 let topic = room.topic.trim();
                 if topic.chars().count() > MAX_TOPIC || topic.contains(char::is_control) {
                     return Err(format!("A topic has up to {MAX_TOPIC} characters").into());
@@ -522,34 +682,38 @@ impl Hub {
                     category: clean_optional(&room.category)?,
                     slow: room.slow.min(MAX_SLOW),
                     limit: room.limit.min(MAX_LIMIT),
-                    ..room
+                    roles: room.roles.into_iter().take(MAX_BADGES).collect(),
+                    ..old
                 })?;
-                self.broadcast_rooms()?;
+                self.access_changed()?;
             }
             ClientMsg::RenameRoom { id, name } => {
                 self.need(me, MANAGE_ROOMS)?;
+                self.room_for(me, id)?;
                 self.store.rename_room(id, &clean_name(&name)?)?;
-                self.broadcast_rooms()?;
+                self.access_changed()?;
             }
             ClientMsg::DeleteRoom { id } => {
                 self.need(me, MANAGE_ROOMS)?;
-                if !self.store.rooms()?.iter().any(|r| r.id != id && !r.voice) {
-                    return Err("The last text channel has to stay".into());
-                }
+                self.room_for(me, id)?;
+                self.check_last_room(id)?;
                 self.store.delete_room(id)?;
-                for c in self.clients.iter_mut().filter(|c| c.voice == Some(id)) {
-                    (c.voice, c.sharing) = (None, false);
-                }
-                self.broadcast_rooms()?;
-                self.broadcast_people()?;
+                self.access_changed()?;
             }
             ClientMsg::SetRole { id, role } => {
                 self.need_owner(me)?;
-                if id == me || role == Role::Owner {
+                let user = self.store.user(id)?;
+                if id == me {
                     return Err("There is exactly one owner".into());
                 }
-                self.store.set_role(id, role)?;
-                self.broadcast_people()?;
+                if user.gone || user.banned {
+                    return Err("They are not on this server any more".into());
+                }
+                match role {
+                    Role::Owner => self.store.set_owner(me, id)?,
+                    role => self.store.set_role(id, role)?,
+                }
+                self.access_changed()?;
             }
             ClientMsg::SaveBadge(badge) => {
                 self.need_owner(me)?;
@@ -576,12 +740,14 @@ impl Hub {
             }
             ClientMsg::GiveBadge { id, badge, on } => {
                 self.need_owner(me)?;
-                self.store.user(id)?;
+                if self.store.user(id)?.gone {
+                    return Err("They are not on this server any more".into());
+                }
                 if !self.server.badges.iter().any(|b| b.id == badge) {
                     return Err("That role is gone".into());
                 }
                 self.store.give_badge(id, badge, on)?;
-                self.broadcast_people()?;
+                self.access_changed()?;
             }
             ClientMsg::TimeOut { id, minutes } => {
                 self.need_power_over(me, id)?;
@@ -600,6 +766,16 @@ impl Hub {
                 self.hang_up(id);
                 self.broadcast_people()?;
             }
+            ClientMsg::Kick { id } => {
+                self.need_power_over(me, id)?;
+                self.remove(id, "You were kicked from this server")?;
+            }
+            ClientMsg::Leave => {
+                if self.need_owner(me).is_ok() {
+                    return Err("Make somebody else the owner first".into());
+                }
+                self.remove(me, "You left this server")?;
+            }
             ClientMsg::Ban { id, banned } => {
                 self.need_power_over(me, id)?;
                 self.store.set_banned(id, banned)?;
@@ -614,8 +790,7 @@ impl Hub {
             }
             ClientMsg::Voice { room } => {
                 if let Some(room) = room {
-                    let rooms = self.store.rooms()?;
-                    let found = rooms.iter().find(|r| r.id == room && r.voice);
+                    let found = Some(self.room_for(me, room)?).filter(|r| r.voice);
                     let limit = found.ok_or("That channel is gone")?.limit as usize;
                     self.check_timeout(me)?;
                     let there = |c: &&Client| c.voice == Some(room) && c.id != me;
@@ -894,6 +1069,242 @@ mod tests {
         assert_eq!(t.hub.clients[0].voice, Some(4));
     }
 
+    fn rooms(rx: &mut Receiver<Message>) -> Vec<u32> {
+        let last = |msg| match msg {
+            ServerMsg::Rooms(rooms) => Some(rooms.iter().map(|r| r.id).collect()),
+            _ => None,
+        };
+        drain(rx).into_iter().filter_map(last).next_back().unwrap()
+    }
+
+    #[test]
+    fn private_channels_stay_private() {
+        let mut t = Test::new();
+        let (owner, _orx) = t.add("owner");
+        let (ann, mut arx) = t.add("ann");
+        let (bob, mut brx) = t.add("bob");
+        t.hub.handle("owner", ClientMsg::SaveBadge(badge(0, 0)));
+        // Bob may manage channels, but not ones that he cannot see.
+        let manager = Badge {
+            name: "Manager".into(),
+            ..badge(0, MANAGE_ROOMS | MANAGE_MESSAGES)
+        };
+        t.hub.handle("owner", ClientMsg::SaveBadge(manager));
+        let give = |id, badge, on| ClientMsg::GiveBadge { id, badge, on };
+        t.hub.handle("owner", give(ann, 1, true));
+        t.hub.handle("owner", give(bob, 2, true));
+        for who in ["ann", "bob"] {
+            t.hub.handle(who, ClientMsg::Voice { room: Some(4) });
+        }
+        t.say("ann", LOBBY, "before");
+        drain(&mut arx);
+        drain(&mut brx);
+
+        let hide = |id, roles: &[u32]| {
+            ClientMsg::EditRoom(Room {
+                id,
+                name: "secret".into(),
+                roles: roles.into(),
+                ..Default::default()
+            })
+        };
+        t.hub.handle("owner", hide(1, &[1]));
+        assert_eq!(rooms(&mut arx), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(rooms(&mut brx), [2, 3, 4, 5, 6]);
+        t.hub.handle("owner", hide(4, &[1]));
+        let seen = people(&mut brx);
+        let voice = |id| seen.iter().find(|p| p.id == id).unwrap().voice;
+        assert_eq!((voice(ann), voice(bob)), (None, None), "bob had to leave");
+        let seen = people(&mut arx);
+        assert_eq!(seen.iter().find(|p| p.id == ann).unwrap().voice, Some(4));
+
+        std::fs::write(t.hub.store.path_of("f"), "data").unwrap();
+        t.hub.store.add_file(ann, "f", "a.txt", 4).unwrap();
+        let with_file = ClientMsg::Chat {
+            place: LOBBY,
+            text: "@Manager @bob".into(),
+            reply: None,
+            file: Some("f".into()),
+        };
+        t.hub.handle("ann", with_file);
+        t.hub.handle("ann", ClientMsg::Typing { place: LOBBY });
+        t.hub.handle("ann", ClientMsg::Pin { id: 2 });
+        assert!(drain(&mut brx).is_empty(), "nothing of it reaches bob");
+        assert!(t.hub.file_for(ann, "f").is_ok() && t.hub.file_for(bob, "f").is_err());
+        let text = || "x".to_string();
+        for msg in [
+            ClientMsg::Chat {
+                place: LOBBY,
+                text: text(),
+                reply: None,
+                file: None,
+            },
+            ClientMsg::History {
+                place: LOBBY,
+                before: None,
+                search: String::new(),
+                pinned: false,
+            },
+            ClientMsg::Poll {
+                place: LOBBY,
+                question: text(),
+                answers: vec![text(), text()],
+                several: false,
+                hours: 1,
+            },
+            ClientMsg::Typing { place: LOBBY },
+            ClientMsg::React { id: 1, reaction: 0 },
+            ClientMsg::Pin { id: 1 },
+            ClientMsg::Delete { id: 1 },
+            hide(1, &[]),
+            ClientMsg::RenameRoom {
+                id: 1,
+                name: text(),
+            },
+            ClientMsg::DeleteRoom { id: 1 },
+            ClientMsg::Voice { room: Some(4) },
+        ] {
+            t.hub.handle("bob", msg);
+            assert!(refused(&mut brx));
+        }
+        let [mut rx, _video] = t.hub.join(bob, "bob".into(), None).unwrap();
+        let ServerMsg::Welcome {
+            rooms: seen,
+            unread,
+            mentions,
+            ..
+        } = drain(&mut rx).remove(0)
+        else {
+            panic!()
+        };
+        assert!(seen.len() == 4 && unread.is_empty() && mentions.is_empty());
+
+        // Losing the role, or the role itself, does not open the door.
+        t.hub.handle("owner", give(ann, 1, false));
+        assert_eq!(rooms(&mut arx), [2, 3, 5, 6]);
+        t.hub.handle("owner", give(bob, 1, true));
+        assert_eq!(rooms(&mut rx), [1, 2, 3, 4, 5, 6]);
+        t.hub.handle("owner", ClientMsg::DeleteBadge { id: 1 });
+        assert_eq!(rooms(&mut rx), [2, 3, 5, 6]);
+        assert_eq!(t.hub.rooms_for(owner).unwrap().len(), 6);
+        t.hub.handle("owner", hide(2, &[2]));
+        t.hub.handle("owner", hide(3, &[2]));
+        t.hub.handle("owner", ClientMsg::DeleteRoom { id: 3 });
+        assert!(t.hub.room_for(ann, 3).is_ok(), "one stays for everyone");
+    }
+
+    #[test]
+    fn polls() {
+        let mut t = Test::new();
+        let (ann, mut arx) = t.add("ann");
+        let (bob, mut brx) = t.add("bob");
+        let poll = |answers: &[&str], several| ClientMsg::Poll {
+            place: LOBBY,
+            question: "Which game?".into(),
+            answers: answers.iter().map(|a| a.to_string()).collect(),
+            several,
+            hours: 1,
+        };
+        let long = "x".repeat(MAX_ANSWER + 1);
+        drain(&mut arx);
+        for wrong in [&["a"][..], &["a", " "], &["a", &long], &["a"; 11]] {
+            t.hub.handle("ann", poll(wrong, false));
+            assert!(refused(&mut arx));
+        }
+        t.hub.handle("ann", poll(&["a", "b", "c"], false));
+        t.hub.handle("ann", poll(&["a", "b", "c"], true));
+        for (who, id, answer) in [
+            ("ann", 1, 0),
+            ("ann", 1, 1),
+            ("bob", 1, 1),
+            ("bob", 1, 3),
+            ("ann", 2, 0),
+            ("ann", 2, 2),
+            ("bob", 2, 0),
+            ("bob", 2, 0),
+        ] {
+            t.hub.handle(who, ClientMsg::Vote { id, answer });
+        }
+        let votes = |id| {
+            let poll = t.hub.store.chat(bob, id).unwrap().poll.unwrap();
+            poll.answers
+                .into_iter()
+                .map(|(_, who)| who)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(votes(1), [vec![], vec![ann, bob], vec![]]);
+        assert_eq!(votes(2), [vec![ann], vec![], vec![ann]]);
+        t.say("ann", LOBBY, "no poll");
+        drain(&mut brx);
+        t.hub.handle("bob", ClientMsg::Vote { id: 3, answer: 0 });
+        assert!(refused(&mut brx));
+        drain(&mut arx);
+        let edit = ClientMsg::Edit {
+            id: 1,
+            text: "Another question?".into(),
+        };
+        t.hub.handle("ann", edit);
+        assert!(refused(&mut arx), "people voted on the old question");
+        let over = Poll {
+            answers: vec![("a".into(), vec![]), ("b".into(), vec![])],
+            several: false,
+            ends: 1,
+        };
+        t.hub
+            .write(ann, LOBBY, "Over", None, None, Some(&over))
+            .unwrap();
+        drain(&mut brx);
+        t.hub.handle("bob", ClientMsg::Vote { id: 4, answer: 0 });
+        assert!(refused(&mut brx));
+    }
+
+    #[test]
+    fn leaving_kicking_and_a_new_owner() {
+        let mut t = Test::new();
+        let (owner, mut orx) = t.add("owner");
+        let (ann, mut arx) = t.add("ann");
+        let (bob, mut brx) = t.add("bob");
+        t.hub.handle("owner", ClientMsg::SaveBadge(badge(0, 0)));
+        let give = ClientMsg::GiveBadge {
+            id: bob,
+            badge: 1,
+            on: true,
+        };
+        t.hub.handle("owner", give);
+        let login = t.hub.store.add_login(bob).unwrap();
+        t.say("bob", LOBBY, "hello");
+        drain(&mut arx);
+        t.hub.handle("ann", ClientMsg::Kick { id: bob });
+        assert!(refused(&mut arx));
+        drain(&mut orx);
+        t.hub.handle("owner", ClientMsg::Leave);
+        assert!(refused(&mut orx), "a server needs an owner");
+
+        t.hub.handle("owner", ClientMsg::Kick { id: bob });
+        assert!(brx.is_closed() || matches!(drain(&mut brx).last(), Some(ServerMsg::Error(_))));
+        assert!(t.hub.who("bob").is_none() && t.hub.store.use_login(&login).unwrap().is_none());
+        let seen = people(&mut arx).into_iter().find(|p| p.id == bob).unwrap();
+        assert!(seen.gone && seen.badges.is_empty() && seen.name == "bob");
+        t.say("ann", Place::Dm(bob), "still there?");
+        assert!(refused(&mut arx));
+
+        let own = |id| ClientMsg::SetRole {
+            id,
+            role: Role::Owner,
+        };
+        drain(&mut orx);
+        t.hub.handle("owner", own(bob));
+        assert!(refused(&mut orx), "not somebody who left");
+        t.hub.handle("owner", own(ann));
+        let role = |t: &Test, id| t.hub.store.user(id).unwrap().role;
+        assert_eq!(
+            (role(&t, owner), role(&t, ann)),
+            (Role::Moderator, Role::Owner)
+        );
+        t.hub.handle("owner", ClientMsg::Leave);
+        assert!(t.hub.store.user(owner).unwrap().gone && role(&t, owner) == Role::Member);
+    }
+
     #[test]
     fn invisible_people_look_offline_to_others_only() {
         let mut t = Test::new();
@@ -926,6 +1337,10 @@ mod tests {
         let (other, _oxr) = t.add("Äiti");
         t.say("bob", Place::Room(2), "hei @Äiti");
         assert_eq!(t.hub.store.mentions(other).unwrap(), [(2, 1)]);
+        t.hub.handle("Ann", ClientMsg::SaveBadge(badge(0, 0)));
+        t.hub.store.give_badge(other, 1, true).unwrap();
+        t.say("bob", Place::Room(3), "@helper please");
+        assert_eq!(t.hub.store.mentions(other).unwrap(), [(2, 1), (3, 1)]);
         t.hub.handle(
             "Ann",
             ClientMsg::Read {
@@ -1258,7 +1673,7 @@ mod tests {
             std::fs::write(t.hub.store.path_of(id), "data").unwrap();
             t.hub.store.add_file(ann, id, "a.txt", 4).unwrap();
         }
-        assert!(t.hub.store.file_for(ann, "f1").is_err(), "not sent yet");
+        assert!(t.hub.file_for(ann, "f1").is_err(), "not sent yet");
         drain(&mut brx);
         let send = |place, file: &str| ClientMsg::Chat {
             place,
@@ -1275,12 +1690,9 @@ mod tests {
 
         t.hub.handle("ann", send(Place::Dm(bob), "f1"));
         t.hub.handle("ann", send(LOBBY, "f2"));
+        assert!(t.hub.file_for(bob, "f1").is_ok() && t.hub.file_for(eve, "f1").is_err());
         assert!(
-            t.hub.store.file_for(bob, "f1").is_ok() && t.hub.store.file_for(eve, "f1").is_err()
-        );
-        assert!(
-            t.hub.store.file_for(eve, "f2").is_ok()
-                && t.hub.store.file_for(eve, "../voicespeak.db").is_err()
+            t.hub.file_for(eve, "f2").is_ok() && t.hub.file_for(eve, "../voicespeak.db").is_err()
         );
 
         let id = t.hub.store.history(ann, LOBBY, None, "", false).unwrap()[0].id;
@@ -1303,11 +1715,27 @@ mod tests {
         drain(&mut brx);
         t.hub.handle("bob", set("p1"));
         assert!(refused(&mut brx), "someone else's upload");
-        assert!(t.hub.store.file_for(bob, "p1").is_err());
+        assert!(t.hub.file_for(bob, "p1").is_err());
         t.hub.handle("ann", set("p1"));
         t.hub.handle("ann", set("big"));
         assert_eq!(t.hub.store.user(ann).unwrap().avatar.as_deref(), Some("p1"));
-        assert!(t.hub.store.file_for(bob, "p1").is_ok());
+        assert!(t.hub.file_for(bob, "p1").is_ok());
+        let icon = |file: Option<&str>| ClientMsg::SetIcon {
+            file: file.map(String::from),
+        };
+        std::fs::write(t.hub.store.path_of("icon"), "data").unwrap();
+        t.hub.store.add_file(ann, "icon", "me.png", 4).unwrap();
+        drain(&mut brx);
+        t.hub.handle("bob", icon(Some("icon")));
+        assert!(refused(&mut brx), "only the owner");
+        t.hub.handle("ann", icon(Some("icon")));
+        assert!(t.hub.file_for(bob, "icon").is_ok());
+        t.hub = Hub::new(Store::open(&t.dir).unwrap(), None).unwrap();
+        assert_eq!(t.hub.server.icon.as_deref(), Some("icon"));
+        let _arx = t.connect(ann, "ann");
+        t.hub.handle("ann", icon(None));
+        assert!(!t.hub.store.path_of("icon").exists() && t.hub.server.icon.is_none());
+
         t.hub.handle("ann", set("p2"));
         assert!(!t.hub.store.path_of("p1").exists() && t.hub.store.path_of("p2").exists());
     }

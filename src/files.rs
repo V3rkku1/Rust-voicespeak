@@ -62,6 +62,25 @@ fn wait<T>(dialog: impl Future<Output = T>) -> Option<T> {
     Some(runtime.block_on(dialog))
 }
 
+/// Reads an answer, but not one without end.
+pub fn read_all(answer: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut data = vec![];
+    answer.take(MAX_FILE as u64).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Asks for a picture, and passes on what `avatar` makes of it.
+pub fn choose_picture(done: impl FnOnce(Result<Vec<u8>, String>) + Send + 'static) {
+    let dialog = rfd::AsyncFileDialog::new().add_filter("Pictures", &IMAGES);
+    let dialog = dialog.pick_file();
+    thread::spawn(move || {
+        if let Some(Some(file)) = wait(dialog) {
+            let data = fs::read(file.path()).map_err(|e| e.to_string());
+            done(data.and_then(|d| avatar(&d).ok_or("This is not a picture".into())));
+        }
+    });
+}
+
 /// Where pictures from the clipboard wait until they are sent.
 fn pasted() -> PathBuf {
     std::env::temp_dir().join("voicespeak-pasted")
@@ -104,13 +123,12 @@ impl Files {
 
     /// Asks for a file. The answer arrives as `Event::Picked`.
     pub fn pick(&self) {
-        self.ask(rfd::AsyncFileDialog::new(), Event::Picked);
-    }
-
-    /// Asks for a picture. The answer arrives as `Event::PickedAvatar`.
-    pub fn pick_avatar(&self) {
-        let dialog = rfd::AsyncFileDialog::new().add_filter("Pictures", &IMAGES);
-        self.ask(dialog, Event::PickedAvatar);
+        let (files, dialog) = (self.clone(), rfd::AsyncFileDialog::new().pick_file());
+        thread::spawn(move || {
+            if let Some(Some(file)) = wait(dialog) {
+                files.report(Event::Picked(file.path().into()));
+            }
+        });
     }
 
     /// Takes a picture from the clipboard, if there is one. It arrives as `Event::Picked`.
@@ -139,25 +157,21 @@ impl Files {
         });
     }
 
-    fn ask(&self, dialog: rfd::AsyncFileDialog, answer: fn(PathBuf) -> Event) {
-        let (files, dialog) = (self.clone(), dialog.pick_file());
-        thread::spawn(move || {
-            if let Some(Some(file)) = wait(dialog) {
-                files.report(answer(file.path().into()));
-            }
+    /// Asks for a picture for the server.
+    pub fn pick_icon(&self) {
+        let files = self.clone();
+        choose_picture(move |picture| match picture {
+            Ok(picture) => files.set_picture(picture, |file| ClientMsg::SetIcon { file }),
+            Err(e) => files.report(Event::Notice(e)),
         });
     }
 
-    /// Cuts the picture to a small square and makes it the profile picture.
-    pub fn set_avatar(&self, path: PathBuf) {
+    /// Uploads what `avatar` returned, and tells the server with `what` to use it.
+    pub fn set_picture(&self, picture: Vec<u8>, what: fn(Option<String>) -> ClientMsg) {
         let files = self.clone();
-        thread::spawn(move || {
-            let small = fs::read(path).map_err(|e| e.to_string());
-            let small = small.and_then(|d| avatar(&d).ok_or("this is not a picture".into()));
-            match small.and_then(|d| files.upload(d, "avatar.png").map_err(|e| e.to_string())) {
-                Ok(id) => send(&files.out, &ClientMsg::SetAvatar { file: Some(id) }),
-                Err(e) => files.report(Event::Notice(format!("The picture was not changed: {e}"))),
-            }
+        thread::spawn(move || match files.upload(picture, "avatar.png") {
+            Ok(id) => send(&files.out, &what(Some(id))),
+            Err(e) => files.report(Event::Notice(format!("The picture was not changed: {e}"))),
         });
     }
 
@@ -201,10 +215,7 @@ impl Files {
 
     fn download(&self, id: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let response = self.call(self.client.get(format!("{}/{id}", self.url)))?;
-        let mut data = vec![];
-        // The server could send without end.
-        response.take(MAX_FILE as u64).read_to_end(&mut data)?;
-        Ok(data)
+        Ok(read_all(response)?)
     }
 
     pub fn save(&self, file: &FileInfo) {
@@ -261,14 +272,15 @@ fn read(data: &[u8]) -> Option<DynamicImage> {
     reader.decode().ok()
 }
 
-fn avatar(data: &[u8]) -> Option<Vec<u8>> {
+/// Cuts a picture to a small square.
+pub fn avatar(data: &[u8]) -> Option<Vec<u8>> {
     let image = read(data)?.resize_to_fill(256, 256, FilterType::Triangle);
     let mut out = Cursor::new(vec![]);
     image.write_to(&mut out, ImageFormat::Png).ok()?;
     Some(out.into_inner())
 }
 
-fn decode(data: &[u8]) -> Option<ColorImage> {
+pub fn decode(data: &[u8]) -> Option<ColorImage> {
     let mut image = read(data)?;
     if image.width().max(image.height()) > PREVIEW {
         image = image.thumbnail(PREVIEW, PREVIEW);

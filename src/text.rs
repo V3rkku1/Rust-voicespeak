@@ -175,9 +175,10 @@ pub fn parse<'a>(text: &'a str, names: &[&str]) -> Vec<(Style, &'a str)> {
 /// Mentions of everybody.
 pub const ALL: [&str; 2] = ["everyone", "here"];
 
-pub fn mentions(text: &str, name: &str) -> bool {
+/// Whether one of these is mentioned, or everybody.
+pub fn mentions(text: &str, names: &[&str]) -> bool {
     text.contains('@')
-        && parse(text, &[name, ALL[0], ALL[1]])
+        && parse(text, &[names, &ALL].concat())
             .iter()
             .any(|(s, _)| *s == Style::Mention)
 }
@@ -400,10 +401,11 @@ mod tests {
             ],
         );
         is("hi 🔥`🔥`", &[(Plain, "hi "), (Emoji, "🔥"), (Code, "🔥")]);
-        assert!(mentions("wake up @everyone", "ann"));
+        assert!(mentions("wake up @everyone", &["ann"]));
+        assert!(mentions("@helper please", &["ann", "Helper"]));
         assert_eq!(typing_emoji("so :fir"), Some((3, "fir")));
         assert!(["12:30", ":f", "a :) b", "::ab"].map(typing_emoji) == [None; 4]);
-        assert!(mentions("hi @Ann!", "ann") && !mentions("hi @Bob", "ann"));
+        assert!(mentions("hi @Ann!", &["ann"]) && !mentions("hi @Bob", &["ann"]));
         assert_eq!(typing_mention("hi @Jo"), Some((4, "Jo")));
         assert_eq!(typing_mention("mail a@b"), None);
     }

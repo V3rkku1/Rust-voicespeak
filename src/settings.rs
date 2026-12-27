@@ -13,6 +13,8 @@ use std::{
 };
 use voicespeak::{MAX_BIO, MAX_NAME, MAX_STATUS, MIN_PASSWORD, Person};
 
+use crate::Saved;
+
 /// Keys that both egui and the system-wide hotkey library know, and that nobody types text with.
 const TALK_KEYS: [&str; 15] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Insert", "Home",
@@ -86,10 +88,16 @@ pub struct Window {
     tab: usize,
     name: String,
     status: String,
+    /// The status before it was changed here.
+    old_status: String,
     bio: String,
     color: u32,
     /// The screen quality that running shares already use.
     pub screen: Quality,
+    /// The recovery code of the account.
+    code: String,
+    /// The server on screen takes a password that the user chose.
+    password: bool,
     passwords: [String; 2],
     devices: [Vec<String>; 2],
     test: Option<audio::Running>,
@@ -107,20 +115,24 @@ pub struct Outcome {
     pub picture: Option<bool>,
     /// The old password and the new one.
     pub change_password: Option<[String; 2]>,
-    pub log_out: bool,
 }
 
 impl Window {
-    pub fn new(name: &str, me: Option<&Person>, screen: Quality) -> Self {
+    /// `me` is how the server on screen knows the user, if there is one.
+    pub fn new(saved: &Saved, me: Option<&Person>, code: String, password: bool) -> Self {
+        let own = || (String::new(), saved.bio.clone(), saved.color);
         let profile = |me: &Person| (me.status.clone(), me.bio.clone(), me.color);
-        let (status, bio, color) = me.map(profile).unwrap_or_default();
+        let (status, bio, color) = me.map_or_else(own, profile);
         Self {
             tab: 0,
-            name: name.into(),
+            name: me.map_or(&saved.name, |me| &me.name).clone(),
+            old_status: status.clone(),
             status,
             bio,
             color,
-            screen,
+            screen: saved.settings.screen,
+            code,
+            password,
             passwords: Default::default(),
             devices: audio::devices(),
             test: None,
@@ -134,37 +146,31 @@ impl Window {
         s: &mut Settings,
         controls: &Arc<Controls>,
         in_call: bool,
+        face: Option<egui::TextureHandle>,
     ) -> Outcome {
         let mut outcome = Outcome::default();
         let mut tab = self.tab;
-        let (close, log_out) = pages(
-            ctx,
-            "settings",
-            &TABS,
-            &mut tab,
-            Some("Log out"),
-            |ui, tab| match tab {
-                0 => self.account(ui, &mut outcome),
-                1 => self.profile(ui, &mut outcome),
-                2 => self.voice(ui, s, controls, in_call),
-                3 => quality(ui, &mut s.screen, (1920, 1080)),
-                4 => look(ui, s),
-                _ => {
-                    toggle(ui, &mut s.sounds, "Sounds for messages and people in calls");
-                    toggle(ui, &mut s.flash, "Flash the taskbar for new messages");
-                    ui.separator();
-                    toggle(ui, &mut s.update, "Install updates automatically");
-                    let version = env!("CARGO_PKG_VERSION");
-                    let version = format!("Version {version}. Emoji by Twemoji, CC-BY 4.0");
-                    ui.label(RichText::new(version).small().color(dim(ui)));
-                }
-            },
-        );
+        let close = pages(ctx, "settings", &TABS, &mut tab, |ui, tab| match tab {
+            0 => self.account(ui, &mut outcome),
+            1 => self.profile(ui, &mut outcome, face),
+            2 => self.voice(ui, s, controls, in_call),
+            3 => quality(ui, &mut s.screen, (1920, 1080)),
+            4 => look(ui, s),
+            _ => {
+                toggle(ui, &mut s.sounds, "Sounds for messages and people in calls");
+                toggle(ui, &mut s.flash, "Flash the taskbar for new messages");
+                ui.separator();
+                toggle(ui, &mut s.update, "Install updates automatically");
+                let version = env!("CARGO_PKG_VERSION");
+                let version = format!("Version {version}. Emoji by Twemoji, CC-BY 4.0");
+                ui.label(RichText::new(version).small().color(dim(ui)));
+            }
+        });
         if tab != self.tab {
             self.tab = tab;
             self.test = None;
         }
-        (outcome.close, outcome.log_out) = (close, log_out);
+        outcome.close = close;
         outcome
     }
 
@@ -180,8 +186,23 @@ impl Window {
                 outcome.rename = Some(self.name.trim().into());
             }
         });
+        let faint = dim(ui);
+        let note = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).small().color(faint));
+        note(ui, "Changes it on every server that you are connected to.");
         ui.add_space(12.0);
-        heading(ui, "Change password");
+        heading(ui, "Recovery code");
+        if ui.button("Copy my recovery code").clicked() {
+            ui.ctx().copy_text(self.code.clone());
+        }
+        note(
+            ui,
+            "Your account is only on this computer. With this code you get it back on another one, so keep it somewhere safe. Never show it to anybody: whoever has it is you, on every server that you joined with a link only.",
+        );
+        if !self.password {
+            return;
+        }
+        ui.add_space(12.0);
+        heading(ui, "Change your password on this server");
         ui.horizontal(|ui| {
             for (value, hint) in self.passwords.iter_mut().zip(["Current", "New"]) {
                 let edit = egui::TextEdit::singleline(value)
@@ -202,9 +223,10 @@ impl Window {
         });
     }
 
-    fn profile(&mut self, ui: &mut Ui, outcome: &mut Outcome) {
+    fn profile(&mut self, ui: &mut Ui, outcome: &mut Outcome, face: Option<egui::TextureHandle>) {
         heading(ui, "Avatar");
         ui.horizontal(|ui| {
+            theme::avatar(ui, &self.name, face, 64.0, None);
             if ui.add(primary(ui, "Change avatar")).clicked() {
                 outcome.picture = Some(true);
             }
@@ -232,7 +254,8 @@ impl Window {
         choose_color(ui, &mut self.color);
         ui.add_space(16.0);
         if ui.add(primary(ui, "Save changes")).clicked() {
-            outcome.status = Some(self.status.clone());
+            let changed = self.status != self.old_status;
+            outcome.status = changed.then(|| self.status.clone());
             outcome.profile = Some((self.bio.clone(), self.color));
         }
     }
@@ -325,19 +348,18 @@ impl Window {
 }
 
 /// Covers the window with a list of pages on the left and the chosen one next to it.
-/// `last` is a red entry at the end of the list. Tells whether to close, and whether that was clicked.
+/// Tells whether to close.
 pub fn pages(
     ctx: &egui::Context,
     id: &'static str,
     tabs: &[(&str, &str)],
     tab: &mut usize,
-    last: Option<&str>,
     add: impl FnOnce(&mut Ui, usize),
-) -> (bool, bool) {
+) -> bool {
     const LIST: f32 = 216.0;
     let all = ctx.content_rect();
     let visuals = ctx.global_style().visuals.clone();
-    let (mut close, mut clicked) = (false, false);
+    let mut close = false;
     let modal = egui::Modal::new(id.into()).frame(egui::Frame::new());
     let modal = modal.show(ctx, |ui| {
         ui.allocate_exact_size(all.size(), Sense::hover());
@@ -357,13 +379,9 @@ pub fn pages(
                     ui.add_space(if i == 0 { 0.0 } else { 12.0 });
                     heading(ui, group);
                 }
-                if theme::tab(ui, name, *tab == i, None).clicked() {
+                if theme::tab(ui, name, *tab == i).clicked() {
                     *tab = i;
                 }
-            }
-            if let Some(last) = last {
-                ui.separator();
-                clicked = theme::tab(ui, last, false, Some(theme::alert(ui))).clicked();
             }
         });
         let right = (left + 700.0).min(all.right() - 72.0);
@@ -389,7 +407,7 @@ pub fn pages(
             });
         });
     });
-    (close || modal.should_close(), clicked)
+    close || modal.should_close()
 }
 
 pub fn percent(value: &mut f32, most: f32) -> egui::Slider<'_> {
